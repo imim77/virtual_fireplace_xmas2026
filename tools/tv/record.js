@@ -62,7 +62,7 @@ async function inPage(onData, fn, arg) {
   const { chromium } = require('playwright');
   const server = await serve(onData);
   const browser = await chromium.launch({
-    args: ['--use-gl=angle', ...(process.env.GPU ? [] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']), '--ignore-gpu-blocklist'],
+    args: ['--use-gl=angle', ...(process.env.GPU ? [] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']), '--ignore-gpu-blocklist', '--js-flags=--expose-gc'],
   });
   try {
     const page = await browser.newPage({ viewport: { width: W, height: H } });
@@ -89,16 +89,36 @@ async function inPage(onData, fn, arg) {
 
 async function frames() {
   const part = `${raw}.part.mkv`;
+  const head = `${raw}.head.mkv`;
+  let first = 0;
+  const join = (to) => {
+    const list = `${raw}.txt`;
+    const tmp = `${raw}.join.mkv`;
+    fs.writeFileSync(list, [head, part].map((f) => `file '${path.resolve(f)}'\n`).join(''));
+    run(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', tmp]);
+    for (const f of [head, part, list]) fs.rmSync(f);
+    fs.renameSync(tmp, to);
+  };
+  if (fs.existsSync(part)) {
+    if (fs.existsSync(head)) join(head);
+    else fs.renameSync(part, head);
+  }
+  if (fs.existsSync(head)) {
+    // An earlier run was cut short: the scene is repeatable, so replay up to there without drawing and carry on
+    first = Number(spawnSync('ffprobe', ['-v', 'error', '-count_packets', '-select_streams', 'v', '-show_entries', 'stream=nb_read_packets',
+      '-of', 'csv=p=0', head]).stdout.toString().trim());
+    console.log(mood, 'resumes at frame', first);
+  }
   const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${W}x${H}`, '-r', String(FPS),
     '-i', '-', '-vf', 'vflip,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '8', part],
   { stdio: ['pipe', 'inherit', 'inherit'] });
   const done = new Promise((ok, no) => ff.on('close', (c) => (c === 0 ? ok() : no(new Error(`ffmpeg ${c}`)))));
-  let n = 0;
+  let n = first;
   const t0 = Date.now();
   await inPage(async (buf) => {
     if (!ff.stdin.write(buf)) await new Promise((ok) => ff.stdin.once('drain', ok));
-    if (++n % 30 === 0) console.log(mood, n, 'of', FRAMES, `${((Date.now() - t0) / 1000 / n).toFixed(2)} s/frame`);
-  }, async ([id, fps, count, loop]) => {
+    if (++n % 30 === 0) console.log(mood, n, 'of', FRAMES, `${((Date.now() - t0) / 1000 / (n - first)).toFixed(2)} s/frame`);
+  }, async ([id, fps, count, loop, skip]) => {
     const { FireplaceRenderer } = await import('/js/renderer.js');
     const canvas = document.querySelector('canvas');
     const r = new FireplaceRenderer(canvas);
@@ -118,15 +138,19 @@ async function frames() {
     const px = new Uint8Array(canvas.width * canvas.height * 4);
     for (let i = 0; i < count; i++) {
       r.step(1 / fps);
+      if (i < skip) continue;
       r.render();
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
-      await fetch('/frame', { method: 'POST', body: px });
+      // As a blob, and swept up now and then, or the browser holds on to every frame it ever sent
+      if (i % 30 === 0) window.gc();
+      await (await fetch('/frame', { method: 'POST', body: new Blob([px]) })).text();
     }
-  }, [mood, FPS, FRAMES, LOOP]);
+  }, [mood, FPS, FRAMES, LOOP, first]);
   ff.stdin.end();
   await done;
-  fs.renameSync(part, raw);
+  if (first) join(raw);
+  else fs.renameSync(part, raw);
 }
 
 async function sound() {
