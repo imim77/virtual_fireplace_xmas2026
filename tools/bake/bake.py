@@ -31,6 +31,8 @@ SHADE_LIFT = (-12, 34)
 
 def PR_BOX(key, pad=8):
     p = PR.PROPS[key]
+    if 'box' in p:
+        return p['box']
     im = PR.sprite(p['src'])
     w = p['frac'] * W
     h = w * im.shape[0] / im.shape[1]
@@ -166,10 +168,10 @@ if __name__ == '__main__':
     os.makedirs(a.out, exist_ok=True)
     sc, mk = build(a.out)
     props = {k: PR.build(k) for k in PR.PROPS}
-    room = [o for o in sc.objects if o.type in ('MESH', 'CURVE') and not o.name.startswith(('prop_', 'chair_s', 'book_s'))]
+    room = [o for o in sc.objects if o.type in ('MESH', 'CURVE') and not o.name.startswith(('prop_', 'chair_s', 'book_s', 'balloon_s'))]
     cam_seen = {o.name: o.visible_camera for o in room}
 
-    def stage(relief=None, solids=False):
+    def stage(relief=None, solids=()):
         """What takes part: the bare room, the room under the props' shadows, or one prop lit by the room."""
         for k, (ob, ctl, sol) in props.items():
             ob.hide_render = k != relief
@@ -177,13 +179,15 @@ if __name__ == '__main__':
         # front of its mouth. The shadows they throw still come from the true flame positions.
         for k in ('coals', 'flameL', 'flameR', 'flameC'):
             for o in S.LIGHTS[k]:
-                o.location.y = -0.85 if relief else 0.0
+                # The balloon hangs higher, so its key comes from further out to light the picture evenly
+                o.location.y = {None: 0.0, 'balloon': -1.5}.get(relief, -0.85)
+                o.location.z = 0.42 if relief == 'balloon' else 0.0
         for o in room:
             if o.name.startswith(('hood', 'bowl', 'log_', 'coals', 'ashbed')):
                 o.hide_render = relief is not None
         for k, (ob, ctl, sol) in props.items():
             for o in sol:
-                o.hide_render = not solids
+                o.hide_render = k not in solids
         for o in room:
             o.visible_camera = cam_seen[o.name] and relief is None
 
@@ -218,9 +222,12 @@ if __name__ == '__main__':
                 cycles(sc, a.spp)
                 region(sc, PR_BOX(part), a.prop_scale)
             else:       # shade0 / shade1: room under the props' shadows, resting low and lifted high
-                stage(solids=part != 'shade_none')
-                lift = SHADE_LIFT[0 if part == 'shade_none' else int(part[-1])]
+                # The balloon hangs so high that one pose will do; pack.py folds its shadow into the other two
+                stage(solids={'shade_none': (), 'shade_balloon': ('balloon',)}.get(part, ('chair', 'book')))
+                lift = SHADE_LIFT[int(part[-1])] if part[-1].isdigit() else 0
                 for k, (_, ctl, _s) in props.items():
+                    if k == 'balloon':
+                        continue
                     base = PR.place(k)
                     ctl.location = ctl.location + type(ctl.location)(PR.place(k, lift) - base) - type(ctl.location)(ctl.get('moved', (0, 0, 0)))
                     ctl['moved'] = tuple(PR.place(k, lift) - base)

@@ -1,4 +1,4 @@
-"""The two levitating props. Their photos become relief geometry so each light shades them properly,
+"""What levitates. The photos of the chair and book become relief geometry so each light shades them properly,
 and simple solids stand in for them when they cast shadows into the room."""
 import math
 
@@ -14,6 +14,8 @@ from calib import *  # noqa: F403
 PROPS = {
     'chair': dict(src='floating-chair.webp', u=0.700, v=0.688, frac=0.145, y=4.30),
     'book': dict(src='floating-book.webp', u=0.310, v=0.632, frac=0.084, y=4.25),
+    # A real mesh, so it needs no sprite: box is what gets rendered (ribbon included), hit is the balloon itself
+    'balloon': dict(u=0.415, v=0.350, frac=0.104, y=4.40, box=(566, 218, 762, 598), hit=(582, 230, 746, 402)),
 }
 
 
@@ -102,8 +104,92 @@ def flatten_sprite(rgb, a, s=60, amount=0.45):
     return np.clip(lin * np.clip((ref / ill) ** amount, .4, 2.5)[..., None], 0.002, 0.85)
 
 
+def foil(name, base, rough=0.16):
+    n = S.N(name)
+    nz = n('TexNoise', {'Vector': n('TexCoord').outputs['Object'], 'Scale': 26.0, 'Detail': 3.0}).outputs[0]
+    b = n('Bump', {'Strength': 0.35, 'Distance': 0.0012, 'Height': nz})
+    p = n('BsdfPrincipled', {'Base Color': (*base, 1), 'Metallic': 1.0, 'Roughness': rough, 'Normal': b.outputs[0]})
+    return n.out(p.outputs[0])
+
+
+def build_balloon():
+    """The inflated foil balloon from balloon.py with the picture printed on its front, a weld and a satin ribbon."""
+    import balloon as BL
+    from photo import to_lin
+    p = PROPS['balloon']
+    d = BL.shape()
+    size = p['frac'] * W * p['y'] / F
+    world = lambda q: np.stack([q[:, 0], -q[:, 2], q[:, 1]], -1) * size      # the print faces the room  # noqa: E731
+    V, Q, M, UV = [], [], [], []
+
+    def add(verts, quads, mat, uv=None):
+        base = sum(len(x) for x in V)
+        V.append(np.asarray(verts, float))
+        Q.append(np.asarray(quads) + base)
+        M.append(np.full(len(quads), mat))
+        UV.append(np.asarray(uv if uv is not None else np.zeros((len(verts), 2)), np.float32))
+    add(world(d['front']), d['quads'], 0, d['uv'])
+    add(world(d['back']), d['quads'][:, ::-1], 1)
+    # The heat-sealed edge
+    r = world(d['rim'])
+    mid = r.mean(0)
+    out = r - mid
+    out[:, 1] = 0
+    out /= np.linalg.norm(out, axis=1)[:, None]
+    n = len(r)
+    add(np.vstack([r, r + out * 0.013]), [(i, (i + 1) % n, n + (i + 1) % n, n + i) for i in range(n)], 1)
+    # Filling neck, then the ribbon: a flat strip that twists as it hangs and curls at its end
+    foot = r[np.argmin(np.abs(r[:, 0] - mid[0]) + 10 * (r[:, 2] - r[:, 2].min()))]
+    t = np.linspace(0, 1, 9)[:, None]
+    w = (0.020 - 0.011 * np.sin(np.pi * np.minimum(t * 1.3, 1)) ** 1)
+    c = foot + np.array([0, 0, 0.012]) - np.array([0, 0, 0.055]) * t
+    add(np.vstack([c - [1, 0, 0] * w, c + [1, 0, 0] * w]), [(i, i + 1, 10 + i, 9 + i) for i in range(8)], 1)
+    m, L = 420, 0.66
+    t = np.linspace(0, 1, m)
+    curl = np.clip((t - 0.55) / 0.45, 0, 1) ** 1.4
+    a = 2 * np.pi * (1.1 * t + 5.2 * curl)
+    rad = 0.004 + 0.020 * curl
+    c = np.stack([foot[0] + 0.016 * np.sin(t * 4.2) + rad * np.cos(a), foot[1] + rad * np.sin(a), foot[2] - 0.036 - L * (t - 0.10 * curl)], -1)
+    tw = a + 0.6
+    side = np.stack([np.cos(tw), np.sin(tw), np.zeros(m)], -1)
+    side = side * np.sqrt(1 - 0.55 * curl)[:, None] + np.stack([np.zeros(m), np.zeros(m), np.sqrt(0.55 * curl)], -1)
+    add(np.vstack([c - side * 0.0045, c + side * 0.0045]), [(i, i + 1, m + i + 1, m + i) for i in range(m - 1)], 2)
+
+    P, F_, mats, uv = np.vstack(V), np.vstack(Q), np.concatenate(M), np.vstack(UV)
+    # Turned a little toward the hearth and leaning back, as they hang
+    yaw, tip = math.radians(9), math.radians(-4)
+    P = P @ np.array([[1, 0, 0], [0, math.cos(tip), math.sin(tip)], [0, -math.sin(tip), math.cos(tip)]])
+    P = P @ np.array([[math.cos(yaw), math.sin(yaw), 0], [-math.sin(yaw), math.cos(yaw), 0], [0, 0, 1]])
+
+    pic = S.np_image('p_balloon', to_lin(np.asarray(Image.open(BL.PHOTO).convert('RGB')).astype(np.float32) / 255) * 0.62, color=True)
+    k = S.N('pm_balloon')
+    tex = k('TexImage', {0: k('TexCoord').outputs['UV']}, image=pic, interpolation='Cubic', extension='EXTEND').outputs[0]
+    printed = k.out(k('BsdfPrincipled', {'Base Color': tex, 'Roughness': 0.45, 'Specular IOR Level': 0.12, 'Coat Weight': 0.75,
+                                         'Coat Roughness': 0.045}).outputs[0])
+    skin = [printed, foil('foil_gold', (0.66, 0.46, 0.22), 0.30), foil('ribbon', (0.55, 0.030, 0.028), 0.30)]
+
+    def mesh(name):
+        ob = S.mesh_ob(name, P, F_, None, smooth=True, pid=30)
+        for x in skin:
+            ob.data.materials.append(x)
+        ob.data.polygons.foreach_set('material_index', mats.astype(np.int32))
+        lay = ob.data.uv_layers.new(name='UVMap')
+        vi = np.empty(len(ob.data.loops), np.int32)
+        ob.data.loops.foreach_get('vertex_index', vi)
+        lay.data.foreach_set('uv', uv[vi].reshape(-1))
+        ob.location = place('balloon')
+        return ob
+    ob, solid = mesh('prop_balloon'), mesh('balloon_s0')
+    solid.visible_camera = False
+    e = bpy.data.objects.new('ctl_balloon', None)
+    S.link(e)
+    return ob, e, [solid]
+
+
 def build(key):
-    """Returns (relief object, [shadow solids])."""
+    """Returns (relief object, control, [shadow solids])."""
+    if key == 'balloon':
+        return build_balloon()
     p = PROPS[key]
     im = sprite(p['src'])
     h, w = im.shape[:2]

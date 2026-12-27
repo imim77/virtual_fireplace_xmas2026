@@ -224,7 +224,7 @@ controlsDock.addEventListener('focusout', () => {
   showHud();
 });
 
-// Interactive spark tossing in the Malm firebox & gentle bounce on floating book/chair
+// Interactive spark tossing in the Malm firebox & gentle bounce on floating book/chair/balloon
 canvas.addEventListener('pointerdown', (e) => {
   if (isPopoverOpen) {
     setAirPlayPopoverOpen(false);

@@ -17,6 +17,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import frost  # noqa: E402
 import photo  # noqa: E402
+import props as PR  # noqa: E402
 from bake import INSET, LAYERS, PR_BOX, SHADE_LIFT, read_exr, rgb_of  # noqa: E402
 from calib import *  # noqa: E402,F403
 
@@ -93,18 +94,17 @@ total += save('room_mask', u8(np.stack([main['sky'][..., 3], (inv - 0.10) / 0.40
 man['invDepth'] = [0.10, 0.40]
 total += save('frost', u8(np.repeat(frost.build()[..., None], 3, -1)), 82)
 
-# --- levitating props, chair beside book on one sheet
-boxes = {k: PR_BOX(k) for k in ('chair', 'book')}
+# --- levitating props on one sheet: the book tucked under the chair, the balloon beside them
+PROPS = ('chair', 'book', 'balloon')
+boxes = {k: PR_BOX(k) for k in PROPS}
 sheet = None
 for k in ROOM:
-    parts = [load(p, k) for p in ('chair', 'book')]
-    h, w = max(p.shape[0] for p in parts), sum(p.shape[1] for p in parts)
-    s = np.zeros((h, w, 4), np.float32)
-    x, rects = 0, {}
-    for name, p in zip(('chair', 'book'), parts):
-        s[:p.shape[0], x:x + p.shape[1]] = p
-        rects[name] = [x, 0, p.shape[1], p.shape[0]]
-        x += p.shape[1]
+    parts = {p: load(p, k) for p in PROPS}
+    (ch_, cw), (bh, bw), (lh, lw) = (parts[p].shape[:2] for p in PROPS)
+    s = np.zeros((max(ch_ + bh, lh), max(cw, bw) + lw, 4), np.float32)
+    rects = dict(chair=[0, 0, cw, ch_], book=[0, ch_, bw, bh], balloon=[max(cw, bw), 0, lw, lh])
+    for name, (x, y, w_, h_) in rects.items():
+        s[y:y + h_, x:x + w_] = parts[name]
     al = s[..., 3:]
     white = float(np.percentile(s[..., :3].max(-1)[al[..., 0] > .5], 99.7))
     man['white']['props'][k] = white
@@ -113,23 +113,25 @@ for k in ROOM:
     total += save('props_' + k, img, 88)
     sheet = s
 total += save('props_mask', u8(np.repeat(sheet[..., 3:], 3, -1)), 92)
-man['props'] = {k: dict(box=boxes[k], rect=rects[k]) for k in boxes}
+man['props'] = {k: dict(box=boxes[k], rect=rects[k], hit=PR.PROPS[k].get('hit', boxes[k])) for k in boxes}
 man['propSheet'] = [sheet.shape[1], sheet.shape[0]]
 
 # --- shadows the props cast: lit-with / lit-without, per light, at two heights
 SH = (960, 540)
 for i in range(len(SHADE_LIFT)):
     r = {}
-    for k in ('flameL', 'flameR', 'flameC', 'moon', 'sky', 'bounce'):
+    def ratio(part, k):
         lum = lambda a: cv2.resize(a[..., :3].mean(-1), SH, interpolation=cv2.INTER_AREA)  # noqa: E731
-        wi, wo = lum(load(f'shade{i}', k)), lum(load('shade_none', k) if k == 'bounce' else main[k])
+        wi, wo = lum(load(part, k)), lum(load('shade_none', k) if k == 'bounce' else main[k])
         floor = np.percentile(wo, 35) + 1e-5
         q = (cv2.GaussianBlur(wi, (0, 0), 0.8) + floor) / (cv2.GaussianBlur(wo, (0, 0), 0.8) + floor)
         # Keep the shadows, drop what is only sampling noise between the two renders
         q = cv2.medianBlur(np.clip(q, 0, 1).astype(np.float32), 5)
         q = cv2.GaussianBlur(q, (0, 0), 1.0 if k == 'moon' else 2.2)
         d = 1 - q
-        r[k] = 1 - d * np.clip((d - 0.05) / 0.12, 0, 1)
+        return 1 - d * np.clip((d - 0.05) / 0.12, 0, 1)
+    for k in ('flameL', 'flameR', 'flameC', 'moon', 'sky', 'bounce'):
+        r[k] = ratio(f'shade{i}', k) * ratio('shade_balloon', k)
     total += save(f'shade{i}_fire', u8(np.stack([r['flameL'], r['flameR'], r['flameC']], -1)), 90)
     total += save(f'shade{i}_night', u8(np.stack([r['moon'], r['sky'], r['bounce']], -1)), 90)
 

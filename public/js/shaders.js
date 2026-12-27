@@ -303,22 +303,27 @@ void main() {
 export const PROP_VS = `#version 300 es
 precision highp float;
 ${VIEW}
-uniform vec2 uCanvas; uniform vec4 uBox, uPose; uniform vec4 uRect; uniform float uDepthInv;
-out vec2 vT;
+uniform vec2 uCanvas; uniform vec4 uBox, uPose; uniform float uDepthInv;
+out vec2 vQ;
 void main() {
   vec2 q = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
   vec2 p = (q - 0.5) * uBox.zw;
   float c = cos(uPose.z), s = sin(uPose.z);
   p = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * uPose.w + uBox.xy + uPose.xy + slide(uDepthInv);
-  vT = uRect.xy + q * uRect.zw;
+  vQ = q;
   gl_Position = vec4(toClip(p, uCanvas), 0.0, 1.0);
 }`;
 
 export const PROP_FS = `#version 300 es
 precision highp float; precision highp sampler2D; precision highp sampler2DArray;
-in vec2 vT; out vec4 o;
+in vec2 vQ; out vec4 o;
 uniform sampler2DArray uProps; uniform sampler2D uPropMask; uniform vec3 uPropLight[7];
+uniform vec4 uRect; uniform vec3 uRibbon;    // where the ribbon starts (0..1 down the sprite), swing, phase
 void main() {
+  vec2 q = vQ;
+  float d = max(0.0, q.y - uRibbon.x) / max(1.0 - uRibbon.x, 1e-3);
+  q.x += uRibbon.y * d * sin(uRibbon.z - d * 3.6);
+  vec2 vT = uRect.xy + clamp(q, 0.0, 1.0) * uRect.zw;
   float a = smoothstep(0.04, 0.96, texture(uPropMask, vT).r);
   vec3 c = vec3(0.0);
   for (int i = 0; i < 7; i++) { vec3 t = texture(uProps, vec3(vT, float(i))).rgb; c += t * t * uPropLight[i]; }

@@ -77,6 +77,7 @@ export class FireplaceRenderer {
     this.floatingProps = {
       book: { u: 0.31, v: 0.632, bobAmp: 0.01, bobSpeed: 1.05, tiltAmp: 0.045, phase: 0.6, impulse: 0, spinImpulse: 0 },
       chair: { u: 0.7, v: 0.688, bobAmp: 0.009, bobSpeed: 0.82, tiltAmp: 0.02, phase: 2.3, impulse: 0, spinImpulse: 0 },
+      balloon: { u: 0.415, v: 0.35, bobAmp: 0.011, bobSpeed: 0.55, tiltAmp: 0.042, phase: 4.4, impulse: 0, spinImpulse: 0, swayAmp: 0.0042 },
     };
     for (let i = 0; i < 110; i++) this.roomEmbers.push(this._createRoomEmber(true));
     for (let i = 0; i < 70; i++) this.motes.push(this._createMote());
@@ -264,6 +265,10 @@ export class FireplaceRenderer {
     this.scale = Math.max(this.vw / iw, this.vh / ih) * (portrait ? 1.0795 : 1.018);
     this.offsetX = (this.vw - iw * this.scale) * 0.5;
     this.offsetY = (this.vh - ih * this.scale) * (portrait ? 0.9 : 0.54);
+    // On narrow screens the balloon drifts in from the side so the whole picture stays in view
+    const left = -this.offsetX / this.scale + 8;
+    const need = left - (this.floatingProps.balloon.u * iw - 72);
+    this.balloonFit = left > 586 && need < 60 ? { shift: need / iw, scale: 0.88 } : { shift: 0, scale: 1 };
   }
 
   // ------------------------------------------------------------------ coordinates & interaction
@@ -298,18 +303,22 @@ export class FireplaceRenderer {
     const p = this.floatingProps[key];
     const bob = Math.sin(this.time * p.bobSpeed + p.phase) * p.bobAmp - p.impulse * 0.022;
     const angle = Math.sin(this.time * p.bobSpeed * 0.72 + p.phase * 1.3) * p.tiltAmp + p.spinImpulse * 0.14;
-    const sway = Math.sin(this.time * p.bobSpeed * 0.43 + p.phase * 2.1) * 0.0016;
-    return { bob, angle, sway };
+    const sway = Math.sin(this.time * p.bobSpeed * 0.43 + p.phase * 2.1) * (p.swayAmp ?? 0.0016);
+    if (key !== 'balloon') return { bob, angle, sway, scale: 1 };
+    return { bob, angle, sway: sway + this.balloonFit.shift, scale: this.balloonFit.scale };
   }
 
   isPointOnFloatingProp(clientX, clientY) {
     if (!this.man) return null;
     const { u, v } = this._clientToImage(clientX, clientY);
-    for (const key of ['book', 'chair']) {
-      const [x0, y0, x1, y1] = this.man.props[key].box;
-      const { bob, sway } = this._propPose(key);
-      const x = (u - sway) * 1600;
-      const y = (v - bob) * 900;
+    for (const key of ['book', 'chair', 'balloon']) {
+      const { box, hit: [x0, y0, x1, y1] } = this.man.props[key];
+      const { bob, sway, scale } = this._propPose(key);
+      // Undo the pose: props move, and scale about the middle of their sprite
+      const bx = (box[0] + box[2]) / 2;
+      const by = (box[1] + box[3]) / 2;
+      const x = ((u - sway) * 1600 - bx) / scale + bx;
+      const y = ((v - bob) * 900 - by) / scale + by;
       const mx = (x1 - x0) * 0.06;
       const my = (y1 - y0) * 0.05;
       if (x > x0 + mx && x < x1 - mx && y > y0 + my && y < y1 - my) return key;
@@ -323,11 +332,13 @@ export class FireplaceRenderer {
     const prop = this.floatingProps[key];
     prop.impulse = Math.min(1.4, prop.impulse + 0.95);
     prop.spinImpulse = (Math.random() < 0.5 ? -1 : 1) * 0.9;
-    const v = prop.v + this._propPose(key).bob;
+    const pose = this._propPose(key);
+    const u = prop.u + pose.sway;
+    const v = prop.v + pose.bob;
     for (let i = 0; i < 16; i++) {
       const ang = (Math.PI * 2 * i) / 16 + (Math.random() - 0.5) * 0.4;
       const speed = 0.028 + Math.random() * 0.045;
-      this._addSpark(prop.u + Math.cos(ang) * 0.018, v + Math.sin(ang) * 0.024, Math.cos(ang) * speed, Math.sin(ang) * speed - 0.035, {
+      this._addSpark(u + Math.cos(ang) * 0.018, v + Math.sin(ang) * 0.024, Math.cos(ang) * speed, Math.sin(ang) * speed - 0.035, {
         size: 0.9 + Math.random() * 0.9,
         maxLife: 0.8 + Math.random() * 0.8,
         hue: 34 + Math.random() * 20,
@@ -771,19 +782,23 @@ export class FireplaceRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
 
-    // 5. The armchair and the book
+    // 5. The balloon, the armchair and the book
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this.p.prop.use({ uView, uCam, uCanvas: canvas, uProps: this.tex.props, uPropMask: this.tex.propMask });
-    gl.uniform3fv(this.p.prop.loc('uPropLight'), this._scaled(light, white.props, roomNames));
-    for (const [key, depth] of [['chair', 4.3], ['book', 4.25]]) {
-      const { box, rect } = man.props[key];
-      const { bob, angle, sway } = this._propPose(key);
+    const propLight = this._scaled(light, white.props, roomNames);
+    for (const [key, depth, gain] of [['balloon', 4.4, 0.52], ['chair', 4.3, 1], ['book', 4.25, 1]]) {
+      // gain: the glossy print sits closer to its key light than the upholstery, so it gets less of the fire
+      gl.uniform3fv(this.p.prop.loc('uPropLight'), propLight.map((v, i) => (i < 12 ? v * gain : v)));
+      const { box, rect, hit } = man.props[key];
+      const { bob, angle, sway, scale } = this._propPose(key);
       const [sw, sh] = man.propSheet;
       this.p.prop.set({
         uBox: [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2, box[2] - box[0], box[3] - box[1]],
-        uPose: [sway * 1600, bob * 900, angle, 1],
+        uPose: [sway * 1600, bob * 900, angle, scale],
         uRect: [rect[0] / sw, rect[1] / sh, rect[2] / sw, rect[3] / sh],
         uDepthInv: 1 / depth,
+        // The balloon's ribbon trails behind its drift, more so toward the loose end
+        uRibbon: key === 'balloon' ? [(hit[3] - box[1]) / (box[3] - box[1]), (4.5 + this.floatingProps[key].impulse * 5) / (box[2] - box[0]), this.time * 1.15] : [1, 0, 0],
       });
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
