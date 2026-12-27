@@ -276,10 +276,10 @@
             </button>
           </div>
           <p class="airplay-popover-copy">
-            Open in <strong>Safari</strong> on iPhone, iPad, or Mac and tap the AirPlay icon to stream video &amp; hearth audio straight to your Apple TV or AirPlay 2 TV.
+            In <strong>Safari</strong> on iPhone, iPad, or Mac, the AirPlay icon plays this mood on your Apple TV or AirPlay 2 TV as a video with hearth sound.
           </p>
           <p class="airplay-popover-copy">
-            On this browser, use <strong>Screen Mirroring</strong> or browser <strong>Cast</strong>, then switch to fullscreen for a clean TV view.
+            To see the live, interactive cabin on the TV, use <strong>Screen Mirroring</strong> or browser <strong>Cast</strong>, then switch to fullscreen.
           </p>
           <p id="airplay-status" class="airplay-popover-copy" hidden></p>
           <button type="button" id="btn-tv-fullscreen" class="airplay-action-btn">
@@ -291,8 +291,10 @@
       <video
         id="airplay-video"
         class="airplay-video"
-        autoplay
+        muted
+        loop
         playsinline
+        preload="none"
         x-webkit-airplay="allow"
         airplay="allow"
         aria-hidden="true"
