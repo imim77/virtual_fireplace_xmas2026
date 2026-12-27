@@ -1,317 +1,318 @@
+import { FULLSCREEN_VS, PingPong, Program, bindTarget, makeTarget } from './gl.js';
+import { NOISE } from './shaders.js';
+
 /**
- * Real-time 2D advected fluid-heat fire simulation on lightweight offscreen
- * buffers. Produces genuinely rising, curling, detaching wood-fire tongues
- * mapped through a photographic blackbody HDR color LUT at 60fps.
+ * GPU fluid fire.
+ *
+ * Three upright sheets of gas (behind, between and in front of the logs) are solved together,
+ * side by side in one texture. Fuel boils off the wood, burns where it meets air - which is what
+ * gives real flames their hollow base and bright skins - and the heat drives the flow upward.
+ *
+ * The same three flicker signals feed the burners here and the baked light layers in the room, so
+ * when the left flame leaps, the shadows it throws leap with it.
  */
+
+const SLABS = 3;
+export const FIRE_DOMAIN = { x0: -0.65, z0: 0.36, w: 1.3, h: 0.78, depth: [4.95, 4.8, 4.6] };
+
+// x, z, radius (m), sheet, flicker group (0 left, 1 right, 2 centre), strength
+const BURNERS = [
+  [-0.25, 0.47, 0.062, 0, 0, 0.92],
+  [-0.05, 0.50, 0.075, 0, 2, 1.0],
+  [0.12, 0.50, 0.066, 0, 2, 0.94],
+  [0.28, 0.47, 0.058, 0, 1, 0.9],
+  [-0.17, 0.475, 0.058, 1, 0, 0.95],
+  [0.0, 0.53, 0.068, 1, 2, 1.0],
+  [0.17, 0.50, 0.058, 1, 1, 0.95],
+  [-0.26, 0.41, 0.046, 2, 0, 0.8],
+  [-0.09, 0.42, 0.040, 2, 0, 0.78],
+  [0.08, 0.42, 0.044, 2, 1, 0.8],
+  [0.25, 0.41, 0.046, 2, 1, 0.8],
+  [0.0, 0.60, 0.040, 1, 2, 0.8],
+];
+
+const HEAD = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 vUv;
+out vec4 o;
+uniform float uTime, uDt, uDraw;
+const float N = ${SLABS.toFixed(1)};
+const vec2 DOM = vec2(${FIRE_DOMAIN.w}, ${FIRE_DOMAIN.h});
+// Steady pull of the flue, strongest over the middle of the hearth
+vec2 draw(vec2 l) { float x = (l.x - 0.5) * 2.0; return vec2(-x * 0.32 * smoothstep(0.1, 0.9, l.y), (0.55 + 0.75 * l.y) * exp(-x * x * 1.1)) * uDraw; }
+float slab(vec2 uv) { return min(floor(uv.x * N), N - 1.0); }
+vec2 local(vec2 uv) { return vec2(fract(min(uv.x * N, N - 1e-4)), uv.y); }
+// Sheets share a texture but must never leak into each other
+vec2 tile(vec2 l, float s, vec2 res) {
+  vec2 m = 0.5 / vec2(res.x / N, res.y);
+  l = clamp(l, m, 1.0 - m);
+  return vec2((l.x + s) / N, l.y);
+}
+`;
+
+const ADVECT_VEL = `${HEAD}
+uniform sampler2D uVel; uniform vec2 uRes;
+void main() {
+  float s = slab(vUv); vec2 l = local(vUv);
+  vec2 v = texture(uVel, vUv).xy + draw(l);
+  vec2 back = l - v * uDt / DOM;
+  o = vec4(texture(uVel, tile(back, s, uRes)).xy * exp(-uDt * vec2(2.6, 1.1)), 0.0, 1.0);
+}`;
+
+const FORCES = `${HEAD}
+${NOISE}
+uniform sampler2D uVel, uDye; uniform vec2 uRes, uDyeRes;
+uniform float uBuoyancy, uTurb, uDraft, uSwirl;
+float curl(vec2 l, float s) {
+  vec2 e = vec2(N / uRes.x, 1.0 / uRes.y);
+  float a = texture(uVel, tile(l + vec2(e.x, 0), s, uRes)).y - texture(uVel, tile(l - vec2(e.x, 0), s, uRes)).y;
+  float b = texture(uVel, tile(l + vec2(0, e.y), s, uRes)).x - texture(uVel, tile(l - vec2(0, e.y), s, uRes)).x;
+  return a - b;
+}
+void main() {
+  float s = slab(vUv); vec2 l = local(vUv);
+  vec2 v = texture(uVel, vUv).xy;
+  vec2 e = vec2(N / uRes.x, 1.0 / uRes.y);
+  // A trace of viscosity stops neighbouring cells drifting out of step
+  v = mix(v, 0.25 * (texture(uVel, tile(l + vec2(e.x, 0), s, uRes)).xy + texture(uVel, tile(l - vec2(e.x, 0), s, uRes)).xy
+                   + texture(uVel, tile(l + vec2(0, e.y), s, uRes)).xy + texture(uVel, tile(l - vec2(0, e.y), s, uRes)).xy), 0.16);
+  vec4 d = texture(uDye, tile(l, s, uDyeRes));
+  vec2 p = l * DOM;
+  float T = d.r;
+  v.y += uDt * uBuoyancy * T;
+  // Vorticity confinement keeps the curls the grid would otherwise blur away
+  float c = curl(l, s);
+  vec2 g = vec2(abs(curl(l + vec2(e.x, 0), s)) - abs(curl(l - vec2(e.x, 0), s)),
+                abs(curl(l + vec2(0, e.y), s)) - abs(curl(l - vec2(0, e.y), s)));
+  g /= length(g) + 1e-3;
+  v += uDt * uSwirl * c * vec2(g.y, -g.x);
+  // Room air tugging at the flames, riding upward with them
+  float t = uTime;
+  vec2 q = vec2(p.x * 7.0 + s * 9.1, p.y * 5.5 - t * 1.9);
+  float n1 = snoise(vec3(q, t * 0.9 + s * 3.7));
+  float n2 = snoise(vec3(q * 2.3 + 4.0, t * 1.7 + s));
+  v.x += uDt * uTurb * (n1 * 7.5 + n2 * 6.5) * smoothstep(0.02, 0.35, T + d.g * 0.5);
+  v.x += uDt * uDraft * 3.0 * l.y;
+  // The hood gathers everything toward the flue
+  v.x -= uDt * (p.x - DOM.x * 0.5) * smoothstep(0.15, 0.8, l.y) * 6.0;
+  v.y = max(v.y, l.y < 0.03 ? 0.0 : -0.35);
+  o = vec4(clamp(v, -4.0, 4.0), 0.0, 1.0);
+}`;
+
+const DIVERGENCE = `${HEAD}
+uniform sampler2D uVel, uDye; uniform vec2 uRes, uDyeRes;
+void main() {
+  float s = slab(vUv); vec2 l = local(vUv); vec2 e = vec2(N / uRes.x, 1.0 / uRes.y);
+  float r = texture(uVel, tile(l + vec2(e.x, 0), s, uRes)).x, q = texture(uVel, tile(l - vec2(e.x, 0), s, uRes)).x;
+  float u = texture(uVel, tile(l + vec2(0, e.y), s, uRes)).y, d = texture(uVel, tile(l - vec2(0, e.y), s, uRes)).y;
+  if (l.y < e.y) d = -u;
+  // Burning gas swells, which fattens the flames instead of folding them into smoke rings
+  float T = texture(uDye, tile(l, s, uDyeRes)).r;
+  o = vec4(0.5 * (r - q + u - d) - 0.012 * T, 0.0, 0.0, 1.0);
+}`;
+
+const PRESSURE = `${HEAD}
+uniform sampler2D uPrs, uDiv; uniform vec2 uRes;
+void main() {
+  float s = slab(vUv); vec2 l = local(vUv); vec2 e = vec2(N / uRes.x, 1.0 / uRes.y);
+  // Open air at the sides and top, solid hearth below
+  float a = (l.x > 1.0 - e.x ? 0.0 : texture(uPrs, tile(l + vec2(e.x, 0), s, uRes)).x)
+          + (l.x < e.x ? 0.0 : texture(uPrs, tile(l - vec2(e.x, 0), s, uRes)).x)
+          + texture(uPrs, tile(l - vec2(0, e.y), s, uRes)).x + (l.y > 1.0 - e.y ? 0.0 : texture(uPrs, tile(l + vec2(0, e.y), s, uRes)).x);
+  o = vec4((a - texture(uDiv, vUv).x) * 0.25, 0.0, 0.0, 1.0);
+}`;
+
+const PROJECT = `${HEAD}
+uniform sampler2D uPrs, uVel; uniform vec2 uRes;
+void main() {
+  float s = slab(vUv); vec2 l = local(vUv); vec2 e = vec2(N / uRes.x, 1.0 / uRes.y);
+  vec2 g = vec2(texture(uPrs, tile(l + vec2(e.x, 0), s, uRes)).x - texture(uPrs, tile(l - vec2(e.x, 0), s, uRes)).x,
+                texture(uPrs, tile(l + vec2(0, e.y), s, uRes)).x - texture(uPrs, tile(l - vec2(0, e.y), s, uRes)).x);
+  o = vec4(texture(uVel, vUv).xy - 0.5 * g, 0.0, 1.0);
+}`;
+
+// r: temperature, g: unburnt fuel
+const BURN = `${HEAD}
+${NOISE}
+uniform sampler2D uVel, uDye; uniform vec2 uRes, uDyeRes;
+uniform vec4 uBurners[${BURNERS.length}];
+uniform vec4 uGain[${BURNERS.length}];
+uniform vec4 uStoke;
+uniform float uCool;
+vec4 sharp(vec2 l, float s) {            // Catmull-Rom: keeps flame edges from going soft
+  vec2 res = vec2(uDyeRes.x / N, uDyeRes.y);
+  vec2 p = l * res, c = floor(p - 0.5) + 0.5, f = p - c;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+  vec2 a = (c - 1.0) / res, b = (c + w2 / w12) / res, d = (c + 2.0) / res;
+  vec4 r = texture(uDye, tile(vec2(b.x, a.y), s, uDyeRes)) * w12.x * w0.y + texture(uDye, tile(vec2(a.x, b.y), s, uDyeRes)) * w0.x * w12.y
+         + texture(uDye, tile(b, s, uDyeRes)) * w12.x * w12.y + texture(uDye, tile(vec2(d.x, b.y), s, uDyeRes)) * w3.x * w12.y
+         + texture(uDye, tile(vec2(b.x, d.y), s, uDyeRes)) * w12.x * w3.y;
+  float k = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return max(r / k, 0.0);
+}
+void main() {
+  float s = slab(vUv); vec2 l = local(vUv);
+  vec2 v = texture(uVel, tile(l, s, uRes)).xy + draw(l);
+  vec2 mid = l - 0.5 * v * uDt / DOM;
+  v = texture(uVel, tile(mid, s, uRes)).xy + draw(mid);
+  vec4 d = sharp(l - v * uDt / DOM, s);
+  float T = d.r, F = texture(uDye, tile(l - v * uDt / DOM, s, uDyeRes)).g;
+  vec2 p = l * DOM + vec2(${FIRE_DOMAIN.x0}, ${FIRE_DOMAIN.z0});
+  for (int i = 0; i < ${BURNERS.length}; i++) {
+    vec4 b = uBurners[i];
+    if (abs(b.w - s) > 0.5) continue;
+    vec2 q = (p - b.xy) / vec2(b.z, b.z * 0.55);
+    float n = 0.66 + 0.50 * snoise(vec3(p.x * 26.0, p.y * 9.0 - uTime * 1.4, uTime * 1.9 + b.x * 40.0));
+    float g = exp(-dot(q, q)) * uGain[i].x * n;
+    F = max(F, g);
+    T = max(T, g * 0.62);
+  }
+  vec2 sq = (p - uStoke.xy) / vec2(0.13, 0.08);
+  float st = exp(-dot(sq, sq)) * uStoke.z;
+  F = max(F, st); T = max(T, st * 0.8);
+  // Oxygen only reaches the outside of the fuel, so it burns in skins
+  float burn = min(F, uDt * 7.5 * F * smoothstep(0.02, 0.55, 1.0 - F) * smoothstep(0.05, 0.2, T));
+  F = max(F - burn - uDt * 0.10, 0.0);
+  T += burn * 1.45;
+  T = max(T - uDt * uCool * (0.72 + 1.5 * T * T) * (1.0 + smoothstep(0.62, 1.0, l.y) * 1.5), 0.0);
+  o = vec4(min(T, 1.6), F, 0.0, 1.0);
+}`;
+
+/** Smooth 1D noise, the raw material of a flicker. */
+function wobble(t, seed) {
+  const i = Math.floor(t);
+  const f = t - i;
+  const h = (n) => {
+    const x = Math.sin(n * 127.1 + seed * 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  const u = f * f * (3 - 2 * f);
+  return h(i) * (1 - u) + h(i + 1) * u;
+}
+
 export class FireSimulation {
-  constructor(width = 128, height = 104) {
-    this.w = width;
-    this.h = height;
-    this.size = width * height;
-
-    // Back (primary blazing hearth) and front (licking log-wrap wisps) heat fields
-    this.heatBack = new Float32Array(this.size);
-    this.nextBack = new Float32Array(this.size);
-    this.heatFront = new Float32Array(this.size);
-    this.nextFront = new Float32Array(this.size);
-
-    this.backCanvas = document.createElement('canvas');
-    this.backCanvas.width = width;
-    this.backCanvas.height = height;
-    this.backCtx = this.backCanvas.getContext('2d');
-    this.backImg = this.backCtx.createImageData(width, height);
-
-    this.frontCanvas = document.createElement('canvas');
-    this.frontCanvas.width = width;
-    this.frontCanvas.height = height;
-    this.frontCtx = this.frontCanvas.getContext('2d');
-    this.frontImg = this.frontCtx.createImageData(width, height);
-
-    this.palette = this._buildBlackbodyPalette();
+  constructor(gl, quality = 1) {
+    this.gl = gl;
     this.time = 0;
-    this.energy = 0.85;
+    this.energy = 0.9;
+    /** Live brightness of the left, right and centre flames; drives both burners and room light. */
+    this.flicker = [1, 1, 1];
+    this.stoke = { x: 0, z: 0.5, power: 0 };
     this._accum = 0;
-    this._bursts = [];
 
-    // Pre-warm the simulation so flames are already blazing cleanly on frame 1
-    for (let i = 0; i < 42; i++) {
-      this._stepFixed(1 / 48, 0.96, 1.0, 0.75, 0.04, 0);
-    }
-    this._renderBuffer(this.heatBack, this.backImg, this.backCtx, 1.0);
-    this._renderBuffer(this.heatFront, this.frontImg, this.frontCtx, 0.86);
+    this.velRes = [160 * SLABS, 96];
+    const d = quality >= 1 ? [480, 288] : [320, 192];
+    this.dyeRes = [d[0] * SLABS, d[1]];
+    const P = (fs, n) => new Program(gl, FULLSCREEN_VS, fs, n);
+    this.p = {
+      advect: P(ADVECT_VEL, 'fire.advect'),
+      forces: P(FORCES, 'fire.forces'),
+      div: P(DIVERGENCE, 'fire.divergence'),
+      prs: P(PRESSURE, 'fire.pressure'),
+      project: P(PROJECT, 'fire.project'),
+      burn: P(BURN, 'fire.burn'),
+    };
+    this.vel = new PingPong(gl, ...this.velRes);
+    this.prs = new PingPong(gl, ...this.velRes);
+    this.dye = new PingPong(gl, ...this.dyeRes);
+    this.div = makeTarget(gl, ...this.velRes);
+    this.ok = this.vel.read.ok && this.dye.read.ok;
+
+    this.burners = new Float32Array(BURNERS.length * 4);
+    this.gain = new Float32Array(BURNERS.length * 4);
+    BURNERS.forEach((b, i) => this.burners.set(b.slice(0, 4), i * 4));
   }
 
-  _buildBlackbodyPalette() {
-    // 256-entry RGBA photographic wood-fire blackbody ramp
-    const lut = new Uint8ClampedArray(256 * 4);
-    const stops = [
-      { t: 0.00, r: 0,   g: 0,   b: 0,   a: 0   },
-      { t: 0.11, r: 28,  g: 4,   b: 0,   a: 0   },
-      { t: 0.22, r: 96,  g: 10,  b: 1,   a: 135 },
-      { t: 0.36, r: 172, g: 28,  b: 2,   a: 218 },
-      { t: 0.52, r: 228, g: 72,  b: 6,   a: 246 },
-      { t: 0.68, r: 255, g: 134, b: 18,  a: 255 },
-      { t: 0.82, r: 255, g: 204, b: 68,  a: 255 },
-      { t: 0.93, r: 255, g: 240, b: 158, a: 255 },
-      { t: 1.00, r: 255, g: 252, b: 226, a: 255 },
-    ];
-
-    for (let i = 0; i < 256; i++) {
-      const t = i / 255;
-      let s0 = stops[0];
-      let s1 = stops[stops.length - 1];
-      for (let j = 0; j < stops.length - 1; j++) {
-        if (t >= stops[j].t && t <= stops[j + 1].t) {
-          s0 = stops[j];
-          s1 = stops[j + 1];
-          break;
-        }
-      }
-      const f = s1.t > s0.t ? (t - s0.t) / (s1.t - s0.t) : 0;
-      const idx = i * 4;
-      lut[idx]     = Math.round(s0.r + (s1.r - s0.r) * f);
-      lut[idx + 1] = Math.round(s0.g + (s1.g - s0.g) * f);
-      lut[idx + 2] = Math.round(s0.b + (s1.b - s0.b) * f);
-      lut[idx + 3] = Math.round(s0.a + (s1.a - s0.a) * f);
-    }
-    return lut;
+  get texture() {
+    return this.dye.read;
   }
 
-  injectStokeBurst(normX = 0.5, normY = 0.72, power = 1.0) {
-    this._bursts.push({
-      x: Math.max(0.22, Math.min(0.78, normX)),
-      y: Math.max(0.45, Math.min(0.92, normY)),
-      power,
-      life: 0.28,
-    });
+  /** normX/normY in the firebox rectangle, y down. */
+  injectStokeBurst(normX = 0.5, normY = 0.7, power = 1) {
+    this.stoke.x = (normX - 0.5) * 0.9;
+    this.stoke.z = 0.40 + (1 - normY) * 0.34;
+    this.stoke.power = Math.min(1.25, power);
+  }
+
+  _updateFlicker(dt, state, stokeBoost) {
+    const t = this.time;
+    const rough = 0.55 + state.flameTurbulence * 0.55;
+    for (let i = 0; i < 3; i++) {
+      const slow = wobble(t * 0.55, i * 7 + 1) - 0.5;
+      const lick = wobble(t * 2.3, i * 7 + 2) - 0.5;
+      const flutter = wobble(t * 7.5, i * 7 + 3) - 0.5;
+      // Every so often a pocket of gas gives out and that side dips
+      const dip = Math.max(0, wobble(t * 0.9, i * 7 + 4) - 0.78) * 2.1;
+      const target = 1 + rough * (slow * 0.55 + lick * 0.5 + flutter * 0.22) - dip * 0.7 + stokeBoost * 0.45;
+      this.flicker[i] += (Math.max(0.25, target) - this.flicker[i]) * (1 - Math.exp(-dt * 16));
+    }
+    this.energy = ((this.flicker[0] + this.flicker[1] + this.flicker[2]) / 3) * (0.55 + 0.45 * state.fireIntensity);
   }
 
   step(dt, state, stokeBoost = 0) {
-    const fixedDt = 1 / 48;
-    this._accum = Math.min(0.08, this._accum + dt);
-    let stepped = false;
-
-    while (this._accum >= fixedDt) {
-      this._accum -= fixedDt;
-      this._stepFixed(
-        fixedDt,
-        state.fireIntensity,
-        state.flameHeight,
-        state.flameTurbulence,
-        state.draftLean,
-        stokeBoost
-      );
-      stepped = true;
-    }
-
-    if (stepped) {
-      this._renderBuffer(this.heatBack, this.backImg, this.backCtx, 1.0);
-      this._renderBuffer(this.heatFront, this.frontImg, this.frontCtx, 0.88);
+    this._updateFlicker(dt, state, stokeBoost);
+    this._accum = Math.min(this._accum + dt, 1 / 24);
+    const h = 1 / 60;
+    let n = 0;
+    while (this._accum >= h * 0.98 && n < 2) {
+      this._accum -= h;
+      this._substep(h, state, stokeBoost);
+      n++;
     }
   }
 
-  _injectFuel(field, cx, cy, rx, ry, strength) {
-    const w = this.w;
-    const h = this.h;
-    const x0 = Math.max(1, Math.floor(cx - rx));
-    const x1 = Math.min(w - 2, Math.ceil(cx + rx));
-    const y0 = Math.max(1, Math.floor(cy - ry));
-    const y1 = Math.min(h - 2, Math.ceil(cy + ry));
-    const invRx = 1 / Math.max(1, rx);
-    const invRy = 1 / Math.max(1, ry);
-
-    for (let y = y0; y <= y1; y++) {
-      const dy = (y - cy) * invRy;
-      const dy2 = dy * dy;
-      const row = y * w;
-      for (let x = x0; x <= x1; x++) {
-        const dx = (x - cx) * invRx;
-        const d2 = dx * dx + dy2;
-        if (d2 >= 1) continue;
-        const falloff = (1 - d2) * (1 - d2);
-        const val = strength * falloff;
-        if (val > field[row + x]) {
-          field[row + x] = val;
-        } else {
-          field[row + x] = Math.min(1.25, field[row + x] + val * 0.35);
-        }
-      }
-    }
+  _pass(program, target, uniforms) {
+    const gl = this.gl;
+    bindTarget(gl, target);
+    program.use(uniforms);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  _stepFixed(dt, intensity, heightScale, turbulence, draftLean, stokeBoost) {
+  _substep(dt, s, stokeBoost) {
+    const gl = this.gl;
     this.time += dt;
     const t = this.time;
-    const w = this.w;
-    const h = this.h;
-    const heatScale = Math.max(0.45, intensity + stokeBoost * 0.45);
+    gl.disable(gl.BLEND);
+    const base = { uTime: t % 1000, uDt: dt, uRes: this.velRes, uDyeRes: this.dyeRes, uDraw: 0.40 + 0.30 * s.flameHeight + stokeBoost * 0.35 };
 
-    // 1. Inject flickering fuel emitters along the glowing ember bed and crossed log seams
-    const back = this.heatBack;
-    const front = this.heatFront;
-
-    // Ember bed base emitters (organic travelling flame waves across the hearth floor)
-    for (let i = 0; i < 9; i++) {
-      const u = 0.25 + (i / 8) * 0.50;
-      const centerWeight = 1 - Math.abs(u - 0.50) * 1.85;
-      const flicker =
-        0.64 +
-        0.26 * Math.sin(t * (4.4 + i * 0.7) + i * 1.9) +
-        0.22 * Math.sin(t * (9.8 + i * 1.1) - i * 2.4) +
-        (Math.random() - 0.34) * 0.34;
-      const str = Math.max(0, (0.72 + centerWeight * 0.52) * flicker * heatScale);
-      this._injectFuel(back, u * w, (0.90 - centerWeight * 0.05) * h, 7.5, 4.8, str);
+    this._pass(this.p.advect, this.vel.write, { ...base, uVel: this.vel.read });
+    this.vel.swap();
+    this._pass(this.p.forces, this.vel.write, {
+      ...base,
+      uVel: this.vel.read,
+      uDye: this.dye.read,
+      uBuoyancy: 6.2 * (0.72 + 0.3 * s.flameHeight),
+      uTurb: 0.55 + s.flameTurbulence * 0.75 + stokeBoost * 0.4,
+      uSwirl: 0.05 + s.flameTurbulence * 0.06,
+      uDraft: s.draftLean + (wobble(t * 0.4, 91) - 0.5) * 0.35 * s.flameTurbulence,
+    });
+    this.vel.swap();
+    this._pass(this.p.div, this.div, { ...base, uVel: this.vel.read, uDye: this.dye.read });
+    for (let i = 0; i < 14; i++) {
+      this._pass(this.p.prs, this.prs.write, { ...base, uPrs: this.prs.read, uDiv: this.div });
+      this.prs.swap();
     }
+    this._pass(this.p.project, this.vel.write, { ...base, uPrs: this.prs.read, uVel: this.vel.read });
+    this.vel.swap();
 
-    // Main central ignition nexus where the birch logs cross (strong roaring flame plume)
-    const nexusFlicker = 0.84 + 0.22 * Math.sin(t * 7.1) + 0.16 * Math.sin(t * 13.4 + 0.9) + Math.random() * 0.24;
-    this._injectFuel(back, 0.48 * w, 0.72 * h, 13.5, 7.2, 1.12 * nexusFlicker * heatScale);
-    this._injectFuel(back, 0.55 * w, 0.76 * h, 11.0, 6.0, 0.96 * (0.82 + 0.18 * Math.cos(t * 6.3)) * heatScale);
-    this._injectFuel(back, 0.44 * w, 0.61 * h, 9.5, 5.2, 0.92 * (0.78 + 0.24 * Math.sin(t * 8.2 + 1.4)) * heatScale);
-
-    // Front licking wisps igniting along the upper edges and gaps of the crossed logs
-    for (let i = 0; i < 7; i++) {
-      const u = 0.30 + (i / 6) * 0.38;
-      const v = 0.86 - Math.sin((i / 6) * Math.PI) * 0.14;
-      const fPulse = 0.64 + 0.30 * Math.sin(t * (5.6 + i * 1.2) + i * 2.1) + (Math.random() - 0.26) * 0.40;
-      if (fPulse > 0.26) {
-        this._injectFuel(front, u * w, v * h, 7.0, 4.8, fPulse * 1.08 * heatScale);
-      }
-    }
-
-    // Active interactive click/stoke bursts
-    for (let i = this._bursts.length - 1; i >= 0; i--) {
-      const b = this._bursts[i];
-      b.life -= dt;
-      if (b.life <= 0) {
-        this._bursts.splice(i, 1);
-        continue;
-      }
-      const p = (b.life / 0.28) * b.power;
-      this._injectFuel(back, b.x * w, b.y * h, 14, 9, 1.25 * p);
-      this._injectFuel(front, b.x * w, b.y * h, 11, 7, 1.12 * p);
-    }
-
-    // 2. Advect & cool both heat fields upward with swirling multi-octave curl turbulence
-    const energyBack = this._advectField(back, this.nextBack, heightScale, turbulence, draftLean, stokeBoost, 0.96);
-    this._advectField(front, this.nextFront, heightScale * 0.95, turbulence * 1.15, draftLean, stokeBoost, 1.08);
-
-    // Swap buffers
-    let tmp = this.heatBack;
-    this.heatBack = this.nextBack;
-    this.nextBack = tmp;
-    tmp = this.heatFront;
-    this.heatFront = this.nextFront;
-    this.nextFront = tmp;
-
-    // Smoothly expose live fire energy so the room firelight flickers in sync with real flames
-    this.energy = this.energy * 0.82 + Math.min(1.5, energyBack * 2.5) * 0.18;
-  }
-
-  _advectField(src, dst, heightScale, turbulence, draftLean, stokeBoost, coolMul) {
-    const w = this.w;
-    const h = this.h;
-    const t = this.time;
-    const invW = 1 / w;
-    const invH = 1 / h;
-
-    const riseBase = (2.38 + stokeBoost * 0.72) * (0.84 + heightScale * 0.32);
-    const coolBase = (0.0094 / Math.max(0.55, heightScale * 0.98)) * coolMul;
-    const turbAmp = 0.74 + turbulence * 1.04 + stokeBoost * 0.45;
-    const leanPx = draftLean * 1.55;
-
-    let energySum = 0;
-
-    for (let y = 1; y < h - 1; y++) {
-      const ny = y * invH; // 0 = top of firebox, 1 = floor
-      const row = y * w;
-      // Gently pull outer edges inward as fire rises into the conical Malm hood throat
-      const funnelPull = (1 - ny) * 0.30;
-      const topCool = ny < 0.18 ? (0.18 - ny) * 0.22 : 0;
-
-      for (let x = 1; x < w - 1; x++) {
-        const nx = x * invW;
-        const dxCenter = nx - 0.5;
-
-        // Multi-octave swirling curl velocity creates licking, curling, detaching flame tongues
-        const w1 = Math.sin(y * 0.13 - t * 5.8 + x * 0.08 + Math.sin(t * 2.1 + x * 0.06) * 1.4);
-        const w2 = Math.cos(y * 0.27 - t * 9.4 - x * 0.17 + Math.sin(y * 0.09 + t * 3.7));
-        const vx = (w1 * 0.72 + w2 * 0.38) * turbAmp + leanPx * (1.15 - ny) - dxCenter * funnelPull * 2.2;
-
-        // Faster buoyancy in hot central column, varied by turbulent eddies
-        const centerBoost = Math.max(0.45, 1.28 - Math.abs(dxCenter) * 1.9);
-        const vy = riseBase * centerBoost * (0.86 + 0.26 * Math.sin(x * 0.18 + t * 6.5 - y * 0.11));
-
-        // Semi-Lagrangian upstream sample (bilinear interpolation for silky fluid motion)
-        let sx = x - vx;
-        let sy = y + vy;
-        if (sx < 1) sx = 1;
-        else if (sx > w - 2.001) sx = w - 2.001;
-        if (sy < 1) sy = 1;
-        else if (sy > h - 2.001) sy = h - 2.001;
-
-        const ix = sx | 0;
-        const iy = sy | 0;
-        const fx = sx - ix;
-        const fy = sy - iy;
-        const idx00 = iy * w + ix;
-        const idx10 = idx00 + 1;
-        const idx01 = idx00 + w;
-        const idx11 = idx01 + 1;
-
-        const topVal = src[idx00] * (1 - fx) + src[idx10] * fx;
-        const botVal = src[idx01] * (1 - fx) + src[idx11] * fx;
-        let val = topVal * (1 - fy) + botVal * fy;
-
-        // Organic turbulent cooling creates realistic dark pockets and licking flame tips
-        const edgeCool = dxCenter * dxCenter * 0.16;
-        const eddyCool = (0.5 + 0.5 * Math.sin(x * 0.23 - y * 0.19 + t * 7.4)) * 0.016 * coolMul;
-        val -= coolBase + topCool + edgeCool + eddyCool;
-
-        if (val < 0) val = 0;
-        else if (val > 1.15) val = 1.15;
-
-        dst[row + x] = val;
-        if (val > 0.15) energySum += val;
-      }
-    }
-
-    // Keep borders zeroed so upscaled canvas never bleeds
-    for (let x = 0; x < w; x++) {
-      dst[x] = 0;
-      dst[(h - 1) * w + x] = 0;
-    }
-    for (let y = 0; y < h; y++) {
-      dst[y * w] = 0;
-      dst[y * w + w - 1] = 0;
-    }
-
-    return energySum / this.size;
-  }
-
-  _renderBuffer(field, imgData, ctx, alphaScale) {
-    const data = imgData.data;
-    const lut = this.palette;
-    const size = this.size;
-
-    for (let i = 0; i < size; i++) {
-      let v = field[i];
-      if (v <= 0.08) {
-        const p = i * 4;
-        data[p] = 0;
-        data[p + 1] = 0;
-        data[p + 2] = 0;
-        data[p + 3] = 0;
-        continue;
-      }
-      // Subtle non-linear HDR contrast curve keeps tips crisp orange-red and core golden
-      const ci = Math.min(255, (Math.pow(Math.min(1, v), 0.92) * 255) | 0) * 4;
-      const p = i * 4;
-      data[p]     = lut[ci];
-      data[p + 1] = lut[ci + 1];
-      data[p + 2] = lut[ci + 2];
-      data[p + 3] = (lut[ci + 3] * alphaScale) | 0;
-    }
-    ctx.putImageData(imgData, 0, 0);
+    BURNERS.forEach((b, i) => {
+      const own = 0.78 + 0.5 * wobble(t * (1.7 + (i % 3) * 0.6), 40 + i);
+      const g = b[5] * own * this.flicker[b[4]] * (0.42 + 0.60 * s.fireIntensity) + stokeBoost * 0.12;
+      this.gain[i * 4] = Math.min(1.15, g);
+    });
+    const st = this.stoke;
+    st.power *= Math.exp(-dt * 7);
+    this._pass(this.p.burn, this.dye.write, {
+      ...base,
+      uVel: this.vel.read,
+      uDye: this.dye.read,
+      uBurners: this.burners,
+      uGain: this.gain,
+      uStoke: [st.x, st.z, st.power > 0.02 ? st.power : 0, 0],
+      uCool: 1.75 / Math.max(0.55, s.flameHeight * (0.86 + 0.14 * s.fireIntensity) + stokeBoost * 0.35),
+    });
+    this.dye.swap();
   }
 }
