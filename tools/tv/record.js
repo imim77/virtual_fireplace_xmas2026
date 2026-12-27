@@ -5,6 +5,7 @@
  *   node record.js frames cozy OUT_DIR     draws and stores the frames (about 20 minutes per mood without a GPU)
  *   node record.js sound  cozy OUT_DIR     renders the soundscape
  *   node record.js pack   cozy OUT_DIR     joins both and writes public/assets/tv/cozy/
+ *   node record.js lists  cozy OUT_DIR     rewrites only the playlists
  *
  * Needs ffmpeg and Playwright with Chromium.
  */
@@ -15,16 +16,16 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..', '..', 'public');
 const FPS = 30;
-const LOOP = 24;                         // seconds; a whole number of AAC frames at 48 kHz, so sound joins cleanly
+const LOOP = 24;                         // seconds, as in tv-stream.js; a whole number of AAC frames at 48 kHz, so sound joins cleanly
 const FADE = 1;                          // the end melts into the start over this long
 const SEGMENT = 4;
-const HOURS = 10;
+const HOURS = 6;
 const [W, H] = (process.env.SIZE || '1920x1080').split('x').map(Number);
 const FRAMES = Number(process.env.FRAMES) || (LOOP + FADE) * FPS;
 
 const [, , job, mood, out] = process.argv;
-if (!['frames', 'sound', 'pack'].includes(job) || !mood || !out) {
-  console.error('usage: node record.js frames|sound|pack cozy|blizzard|aurora|embers OUT_DIR');
+if (!['frames', 'sound', 'pack', 'lists'].includes(job) || !mood || !out) {
+  console.error('usage: node record.js frames|sound|pack|lists cozy|blizzard|aurora|embers OUT_DIR');
   process.exit(1);
 }
 fs.mkdirSync(out, { recursive: true });
@@ -212,14 +213,26 @@ function pack() {
   run(['-copyts', '-i', `concat:${middle.join('|')}`, '-c', 'copy', '-f', 'hls', '-hls_time', String(SEGMENT), '-hls_list_size', '0',
     '-hls_segment_options', 'mpegts_flags=+initial_discontinuity', '-hls_segment_filename', path.join(dir, '%d.ts'), path.join(tmp, 'middle.m3u8')]);
 
-  // The TV fetches this list itself and simply plays on, round after round, with no gap to rewind
-  const round = Array.from({ length: per }, (_, i) => `#EXTINF:${SEGMENT}.0,\n${i}.ts\n`).join('');
-  fs.writeFileSync(path.join(dir, 'index.m3u8'),
-    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${SEGMENT}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n` +
-    Array(Math.round((HOURS * 3600) / LOOP)).fill(round).join('#EXT-X-DISCONTINUITY\n') + '#EXT-X-ENDLIST\n');
+  lists();
 }
 
-Promise.resolve({ frames, sound, pack }[job]()).catch((e) => {
+/** The TV fetches these itself and simply plays on, round after round. tv-stream.js moves the clock on. */
+function lists() {
+  const dir = path.join(ROOT, 'assets', 'tv', mood);
+  const per = LOOP / SEGMENT;
+  const sizes = Array.from({ length: per }, (_, i) => fs.statSync(path.join(dir, `${i}.ts`)).size);
+  const rate = (bytes, seconds) => Math.ceil((bytes * 8) / seconds / 1000) * 1000;
+  let rows = '';
+  for (let r = 0; r < (HOURS * 3600) / LOOP; r++) for (let i = 0; i < per; i++) rows += `#EXTINF:${SEGMENT}.0,\nr${r}/${i}.ts\n`;
+  fs.writeFileSync(path.join(dir, 'index.m3u8'),
+    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${SEGMENT}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n${rows}#EXT-X-ENDLIST\n`);
+  // Says up front that this is video, and of which kind, before a single piece is loaded
+  fs.writeFileSync(path.join(dir, 'master.m3u8'),
+    `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=${rate(Math.max(...sizes), SEGMENT)},` +
+    `AVERAGE-BANDWIDTH=${rate(sizes.reduce((x, y) => x + y), LOOP)},CODECS="avc1.640029,mp4a.40.2",RESOLUTION=${W}x${H},FRAME-RATE=${FPS}.000\nindex.m3u8\n`);
+}
+
+Promise.resolve({ frames, sound, pack, lists }[job]()).catch((e) => {
   console.error(e);
   process.exit(1);
 });

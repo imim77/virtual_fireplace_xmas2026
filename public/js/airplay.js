@@ -8,7 +8,7 @@
  */
 const HLS = 'application/vnd.apple.mpegurl';
 const RECORDED_AT = 0.72;                // master volume the loops were recorded with
-const streamUrl = (mood) => new URL(`assets/tv/${mood}/index.m3u8`, document.baseURI).href;
+const streamUrl = (mood) => new URL(`assets/tv/${mood}/master.m3u8`, document.baseURI).href;
 
 export class AirPlayController {
   constructor({ video, audio, mood, onStateChange }) {
