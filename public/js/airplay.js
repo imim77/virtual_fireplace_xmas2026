@@ -8,7 +8,8 @@
  */
 const HLS = 'application/vnd.apple.mpegurl';
 const RECORDED_AT = 0.72;                // master volume the loops were recorded with
-const streamUrl = (mood) => new URL(`assets/tv/${mood}/index.m3u8`, document.baseURI).href;
+const PATIENCE = 90000;                  // choosing a TV can include typing the code it shows
+const streamUrl = (mood) => new URL(`assets/tv/${mood}/master.m3u8`, document.baseURI).href;
 
 export class AirPlayController {
   constructor({ video, audio, mood, onStateChange }) {
@@ -21,11 +22,13 @@ export class AirPlayController {
     this.targetsAvailable = false;
     this.failed = false;
     this.failedInUse = false;            // failed after the person asked for the TV, so worth telling them
+    this.stuck = false;                  // the TV took the video but does not play it
     this.muted = false;
-    this._handedOver = false;            // sound comes from the video rather than from the page
+    this.hasSound = false;               // sound comes from the video rather than from the page
     this._switchingUntil = 0;
     this._revertTimer = null;
     this._checkTimer = null;
+    this._stuckTimer = null;
 
     this.hasWebKitAirPlay = typeof video.webkitShowPlaybackTargetPicker === 'function';
     this.hasRemotePlayback = Boolean(video.remote && typeof video.remote.prompt === 'function');
@@ -55,13 +58,14 @@ export class AirPlayController {
     video.addEventListener('error', () => {
       if (!video.getAttribute('src')) return;
       this.failed = true;
-      this.failedInUse = this._handedOver;
+      this.failedInUse = this.hasSound;
       this._disconnected();
     });
-    // The picker was closed without choosing a TV
-    window.addEventListener('pointerdown', (e) => {
-      if (this._handedOver && !this.isStreamingToTV && !e.target.closest?.('#btn-airplay')) this._disconnected();
-    });
+    // Safari lets a video start by itself only after a tap has touched it once. With that done, choosing the
+    // TV in Control Center rather than here brings the picture up too.
+    document.addEventListener('click', () => {
+      if (this.hasWebKitAirPlay && !this.hasSound && video.getAttribute('src')) video.load();
+    }, { once: true });
   }
 
   /** Loads the stream's first moments ahead of time: Safari opens its picker only for a video it knows. */
@@ -84,7 +88,8 @@ export class AirPlayController {
     // The TV may let go for a moment between two videos: that is not the end of the show
     if (this.isStreamingToTV) this._switchingUntil = performance.now() + 4000;
     this._load();
-    if (this._handedOver) this._play();
+    if (this.hasSound) this._play();
+    if (this.isStreamingToTV) this._watch();
   }
 
   _play() {
@@ -97,8 +102,9 @@ export class AirPlayController {
       this._connected();
       return;
     }
+    if (!this.isStreamingToTV) return;   // still connecting
     const wait = this._switchingUntil - performance.now();
-    if (this.isStreamingToTV && wait > 0) this._checkTimer = setTimeout(() => this._syncTarget(), wait);
+    if (wait > 0) this._checkTimer = setTimeout(() => this._syncTarget(), wait);
     else this._disconnected();
   }
 
@@ -107,15 +113,30 @@ export class AirPlayController {
     this.isStreamingToTV = true;
     this._takeSound();
     this._play();
+    this._watch();
     this._emitState();
+  }
+
+  /** Speaks up when the TV accepted the video but its clock does not move. */
+  _watch() {
+    clearTimeout(this._stuckTimer);
+    this.stuck = false;
+    const from = this.video.currentTime;
+    this._stuckTimer = setTimeout(() => {
+      if (!this.isStreamingToTV || this.video.paused || Math.abs(this.video.currentTime - from) > 1) return;
+      this.stuck = true;
+      this._emitState();
+    }, this.stuckAfter ?? 25000);
   }
 
   _disconnected() {
     clearTimeout(this._revertTimer);
+    clearTimeout(this._stuckTimer);
+    this.stuck = false;
     this.isStreamingToTV = false;
     this.muted = false;
-    if (this._handedOver) {
-      this._handedOver = false;
+    if (this.hasSound) {
+      this.hasSound = false;
       this.video.pause();
       this.video.muted = true;
       this.audio.setLocalOutputMuted(false);
@@ -125,7 +146,7 @@ export class AirPlayController {
 
   /** The page's own sound must stop entirely: while it runs, the TV may treat it as the thing to play. */
   _takeSound() {
-    this._handedOver = true;
+    this.hasSound = true;
     this.audio.setLocalOutputMuted(true);
     this.video.muted = this.muted;
     this.setVolume(this.audio.volume);
@@ -141,7 +162,7 @@ export class AirPlayController {
     this.video.volume = Math.min(1, volume / RECORDED_AT);    // iPhones ignore this: the TV remote rules there
   }
 
-  /** Returns whether the TV now has sound. */
+  /** Returns whether there is sound now. */
   toggleMuted() {
     this.muted = !this.muted;
     this.video.muted = this.muted;
@@ -153,6 +174,8 @@ export class AirPlayController {
       isStreamingToTV: this.isStreamingToTV,
       targetsAvailable: this.targetsAvailable,
       failed: this.failedInUse,
+      stuck: this.stuck,
+      soundOn: this.hasSound ? !this.muted : this.audio.enabled,
     });
   }
 
@@ -183,10 +206,11 @@ export class AirPlayController {
       if (!this.isStreamingToTV) {
         this._takeSound();
         this._play();
+        this._emitState();
         clearTimeout(this._revertTimer);
         this._revertTimer = setTimeout(() => {
           if (!this.isStreamingToTV) this._disconnected();
-        }, 20000);
+        }, this.patience ?? PATIENCE);
       }
       try {
         if (this.video.readyState < HTMLMediaElement.HAVE_METADATA && navigator.maxTouchPoints === 0) {
