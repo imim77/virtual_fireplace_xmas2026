@@ -1,351 +1,277 @@
 import { PRESETS, clonePresetState, lerpPresetState } from './presets.js';
-import { FireSimulation } from './fire-sim.js';
+import { FIRE_DOMAIN, FireSimulation } from './fire-sim.js';
+import {
+  FULLSCREEN_VS,
+  Program,
+  bindTarget,
+  freeTarget,
+  loadBitmap,
+  makeTarget,
+  texture2D,
+  textureArray,
+} from './gl.js';
+import * as S from './shaders.js';
 
-const DEFAULT_METRICS = {
-  imageWidth: 1600,
-  imageHeight: 900,
-  firebox: { x: 0.41437, y: 0.67778, w: 0.17125, h: 0.14222, cx: 0.49969, topY: 0.67778, bottomY: 0.82 },
-  windows: { x: 0.17688, y: 0.05556, w: 0.65063, h: 0.74556, cx: 0.50187, topY: 0.05556, bottomY: 0.80111 },
-};
+/**
+ * Alpine Hearth renderer.
+ *
+ * The cabin was path-traced offline once per light source (tools/bake). Here those layers are
+ * re-lit every frame in linear HDR by the live fire, moon, sky and lamps, so shadows, bounce and
+ * reflections are physically consistent and still move with the flames.
+ */
 
-function clamp(v, min, max) {
-  return v < min ? min : v > max ? max : v;
-}
+const ASSETS = 'assets/bake/';
+const LAYERS = ['coals', 'flameL', 'flameR', 'flameC', 'moon', 'sky', 'lamps', 'embers'];
+const MAX_PARTICLES = 900;
+const BLOOM_LEVELS = 6;
+const MAX_PIXELS = 2560 * 1440;
 
-function loadImage(src) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.decoding = 'async';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`Failed to load ${src}`));
-    img.src = src;
-  });
-}
+// Firebox mouth as fractions of the 1600x900 plate (hit-testing and spark spawning)
+const FIREBOX = { x: 0.415, y: 0.668, w: 0.172, h: 0.158, cx: 0.5006, topY: 0.668, bottomY: 0.826 };
 
-function makeSeededRandom(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 4294967296;
-  };
+const clamp = (v, min, max) => (v < min ? min : v > max ? max : v);
+const linear = (c) => Math.pow(c / 255, 2.2);
+const mix = (a, b, t) => a + (b - a) * t;
+
+/** Hot things by hue: 20 is deep ember, 50 is pale gold. Linear light. */
+function emberColor(hue, gain) {
+  const t = clamp((hue - 14) / 42, 0, 1);
+  return [gain, gain * mix(0.16, 0.62, t), gain * mix(0.012, 0.22, t * t)];
 }
 
 export class FireplaceRenderer {
   constructor(canvas) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext('2d', { alpha: false });
     this.vw = 1280;
     this.vh = 720;
     this.dpr = 1;
-
-    this.metrics = DEFAULT_METRICS;
+    this.metrics = { imageWidth: 1600, imageHeight: 900, firebox: FIREBOX };
     this.assetsReady = false;
-    this.images = {
-      scene: null,
-      alpineBackdrop: null,
-      logBack: null,
-      logLeft: null,
-      logRight: null,
-      floatingBook: null,
-      floatingChair: null,
-    };
-    this.shaded = {
-      logBack: null,
-      logLeft: null,
-      logRight: null,
-      floatingBook: null,
-      floatingChair: null,
-    };
+    this.supported = true;
 
-    // Cover transform metrics
     this.scale = 1;
     this.offsetX = 0;
     this.offsetY = 0;
 
-    // Preset state & smooth blending
     this.targetPresetId = 'cozy';
     this.targetPreset = PRESETS.cozy;
     this.state = clonePresetState(PRESETS.cozy);
     this.stokeBoost = 0;
     this.time = 0;
 
-    // Real-time fluid fire simulation (128x104 advected heat grid)
-    this.fireSim = new FireSimulation(128, 104);
+    // Running phases, so changing speed never makes snow or aurora jump
+    this.snowFall = 0;
+    this.snowDrift = 0;
+    this.auroraPhase = 40;
+    this.auroraSurge = 0;
+    this.meteor = { life: 0, x: 0, y: 0, angle: 0, wait: 14 };
 
-    // Procedural particles
-    this.stars = [];
-    this.snowflakes = [];
-    this.fireboxMotes = [];
+    // Gentle head movement: idle drift plus the pointer
+    this.pointer = { x: 0, y: 0 };
+    this.cam = { x: 0, z: 0 };
+    this.calm = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+
     this.sparks = [];
     this.roomEmbers = [];
-
-    // Levitating photographic cabin elements positioned cleanly in the chalet
+    this.motes = [];
     this.floatingProps = {
-      book: {
-        u: 0.31,
-        v: 0.64,
-        widthFrac: 0.084,
-        bobAmp: 0.010,
-        bobSpeed: 1.05,
-        tiltAmp: 0.045,
-        phase: 0.6,
-        impulse: 0,
-        spinImpulse: 0,
-      },
-      chair: {
-        u: 0.70,
-        v: 0.69,
-        widthFrac: 0.145,
-        bobAmp: 0.009,
-        bobSpeed: 0.82,
-        tiltAmp: 0.020,
-        phase: 2.3,
-        impulse: 0,
-        spinImpulse: 0,
-      },
+      book: { u: 0.31, v: 0.632, bobAmp: 0.01, bobSpeed: 1.05, tiltAmp: 0.045, phase: 0.6, impulse: 0, spinImpulse: 0 },
+      chair: { u: 0.7, v: 0.688, bobAmp: 0.009, bobSpeed: 0.82, tiltAmp: 0.02, phase: 2.3, impulse: 0, spinImpulse: 0 },
+      balloon: { u: 0.415, v: 0.35, bobAmp: 0.011, bobSpeed: 0.55, tiltAmp: 0.042, phase: 4.4, impulse: 0, spinImpulse: 0, swayAmp: 0.0042 },
     };
+    for (let i = 0; i < 110; i++) this.roomEmbers.push(this._createRoomEmber(true));
+    for (let i = 0; i < 70; i++) this.motes.push(this._createMote());
 
-    // Lightweight offscreen buffer for silky, banding-free aurora without ctx.filter blur
-    this.auroraCanvas = document.createElement('canvas');
-    this.auroraCanvas.width = 160;
-    this.auroraCanvas.height = 90;
-    this.auroraCtx = this.auroraCanvas.getContext('2d');
+    this.particleData = new Float32Array(MAX_PARTICLES * 11);
+    this.particleCount = 0;
+    this.renderScale = 1;
+    this._frameMs = 16;
+    this._sinceScale = 0;
 
-    this._initSceneGeometry();
+    this._initGL();
+    window.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
+      this.pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+      this.pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
+    });
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.assetsReady = false;
+      this.canvas.classList.remove('is-live');
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      this._initGL();
+      this.resize();
+      this.loadAssets().catch((err) => console.error('Asset loading error:', err));
+    });
     this.resize();
   }
 
-  _initSceneGeometry() {
-    const rand = makeSeededRandom(20261227);
+  // ------------------------------------------------------------------ setup
 
-    // Subtle twinkling pinpoint stars in the upper Arctic night sky above the photographic peaks
-    this.stars = [];
-    for (let i = 0; i < 85; i++) {
-      this.stars.push({
-        u: 0.16 + rand() * 0.68,
-        v: 0.03 + rand() * 0.44,
-        r: 0.45 + rand() * 0.95,
-        phase: rand() * Math.PI * 2,
-        speed: 0.8 + rand() * 2.0,
-        alpha: 0.28 + rand() * 0.55,
-      });
+  _initGL() {
+    const gl = this.canvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+    });
+    const floats = gl && (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
+    if (!gl || !floats) {
+      this._unsupported('WebGL2 with float render targets is unavailable');
+      return;
+    }
+    gl.getExtension('OES_texture_float_linear');
+    this.gl = gl;
+    this.targets = null;
+    try {
+      const P = (vs, fs, n) => new Program(gl, vs, fs, n);
+      this.p = {
+        aurora: P(FULLSCREEN_VS, S.AURORA_FS, 'aurora'),
+        exterior: P(FULLSCREEN_VS, S.EXTERIOR_FS, 'exterior'),
+        copy: P(FULLSCREEN_VS, S.COPY_FS, 'copy'),
+        snow: P(S.SNOW_VS, S.SNOW_FS, 'snow'),
+        room: P(FULLSCREEN_VS, S.ROOM_FS, 'room'),
+        flame: P(FULLSCREEN_VS, S.FLAME_FS, 'flame'),
+        prop: P(S.PROP_VS, S.PROP_FS, 'prop'),
+        particle: P(S.PARTICLE_VS, S.PARTICLE_FS, 'particle'),
+        down: P(FULLSCREEN_VS, S.DOWN_FS, 'bloom.down'),
+        up: P(FULLSCREEN_VS, S.UP_FS, 'bloom.up'),
+        final: P(FULLSCREEN_VS, S.FINAL_FS, 'final'),
+      };
+      this.fireSim = new FireSimulation(gl, this._isSmallDevice() ? 0.6 : 1);
+      if (!this.fireSim.ok) throw new Error('float render targets are incomplete');
+    } catch (err) {
+      this._unsupported(err);
+      return;
     }
 
-    // Snowflakes pool (up to 300 active)
-    this.snowflakes = [];
-    for (let i = 0; i < 300; i++) {
-      const depth = rand();
-      this.snowflakes.push({
-        u: 0.15 + rand() * 0.72,
-        v: 0.02 + rand() * 0.82,
-        depth,
-        size: 0.8 + depth * 2.6,
-        speedMul: 0.55 + depth * 1.15,
-        driftPhase: rand() * Math.PI * 2,
-        driftAmp: 0.008 + rand() * 0.018,
-        alpha: 0.25 + depth * 0.65,
-      });
-    }
-
-    // Ambient floating room embers pool
-    this.roomEmbers = [];
-    for (let i = 0; i < 110; i++) {
-      this.roomEmbers.push(this._createRoomEmber(true));
-    }
-
-    // Crisp golden micro-sparks & embers suspended inside the firebox cavity
-    this.fireboxMotes = [];
-    for (let i = 0; i < 48; i++) {
-      this.fireboxMotes.push({
-        rx: (rand() - 0.5) * 0.94,
-        ry: 0.08 + rand() * 0.88,
-        speed: 0.14 + rand() * 0.34,
-        size: 0.65 + rand() * 1.65,
-        phase: rand() * Math.PI * 2,
-        drift: 0.025 + rand() * 0.055,
-        hue: 22 + rand() * 34,
-      });
-    }
+    this.emptyVao = gl.createVertexArray();
+    this.particleVao = gl.createVertexArray();
+    this.particleVbo = gl.createBuffer();
+    gl.bindVertexArray(this.particleVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.particleVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.particleData.byteLength, gl.DYNAMIC_DRAW);
+    [[0, 4, 0], [1, 4, 16], [2, 3, 32]].forEach(([loc, size, off]) => {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 44, off);
+      gl.vertexAttribDivisor(loc, 1);
+    });
+    gl.bindVertexArray(this.emptyVao);
   }
 
-  _createRoomEmber(randomY = false) {
-    const fb = this.metrics.firebox;
-    return {
-      u: randomY ? 0.12 + Math.random() * 0.76 : fb.cx + (Math.random() - 0.5) * fb.w * 0.9,
-      v: randomY ? Math.random() * 0.92 : fb.topY + 0.02 + Math.random() * 0.08,
-      vu: (Math.random() - 0.5) * 0.028,
-      vv: -(0.022 + Math.random() * 0.055),
-      size: 0.8 + Math.random() * 2.2,
-      life: randomY ? Math.random() : 0,
-      maxLife: 4.5 + Math.random() * 7.5,
-      phase: Math.random() * Math.PI * 2,
-      hue: 16 + Math.random() * 34,
-    };
+  /** Without a capable GPU the pre-rendered still behind the canvas stays on screen. */
+  _unsupported(reason) {
+    console.warn('Showing the still cabin instead of the live scene:', reason);
+    this.supported = false;
+    this.gl = null;
+    this.canvas.classList.remove('is-live');
+  }
+
+  _isSmallDevice() {
+    return Math.min(window.innerWidth, window.innerHeight) < 600;
   }
 
   async loadAssets() {
-    const [
-      metricsResp,
-      scene,
-      alpineBackdrop,
-      logBack,
-      logLeft,
-      logRight,
-      floatingBook,
-      floatingChair,
-    ] = await Promise.all([
-      fetch('assets/scene-metrics.json').then((r) => (r.ok ? r.json() : DEFAULT_METRICS)).catch(() => DEFAULT_METRICS),
-      loadImage('assets/chalet-scene.webp'),
-      loadImage('assets/alpine-backdrop.webp?v=2'),
-      loadImage('assets/log-back.webp'),
-      loadImage('assets/log-left.webp'),
-      loadImage('assets/log-right.webp'),
-      loadImage('assets/floating-book.webp?v=2'),
-      loadImage('assets/floating-chair.webp?v=2'),
-    ]);
-
-    this.metrics = metricsResp || DEFAULT_METRICS;
-    this.images.scene = scene;
-    this.images.alpineBackdrop = alpineBackdrop;
-    this.images.logBack = logBack;
-    this.images.logLeft = logLeft;
-    this.images.logRight = logRight;
-    this.images.floatingBook = floatingBook;
-    this.images.floatingChair = floatingChair;
-    this._buildShadedSprites();
+    if (!this.supported) return;
+    const gl = this.gl;
+    const room = LAYERS.slice(0, 7);
+    const image = (n) => loadBitmap(`${ASSETS}${n}.webp`);
+    const all = (prefix, names) => Promise.all(names.map((n) => image(prefix + n)));
+    const [man, roomImg, hearthImg, propImg, backdrop, roomMask, frost, hearthMask, propMask, s0f, s0n, s1f, s1n] =
+      await Promise.all([
+        fetch(`${ASSETS}manifest.json`).then((r) => r.json()),
+        all('room_', room),
+        all('hearth_', LAYERS),
+        all('props_', room),
+        image('backdrop'),
+        image('room_mask'),
+        image('frost'),
+        image('hearth_mask'),
+        image('props_mask'),
+        image('shade0_fire'),
+        image('shade0_night'),
+        image('shade1_fire'),
+        image('shade1_night'),
+      ]);
+    if (gl.isContextLost()) return;
+    this.man = man;
+    this.tex = {
+      room: textureArray(gl, roomImg),
+      hearth: textureArray(gl, hearthImg),
+      props: textureArray(gl, propImg),
+      backdrop: texture2D(gl, backdrop),
+      roomMask: texture2D(gl, roomMask),
+      frost: texture2D(gl, frost),
+      hearthMask: texture2D(gl, hearthMask),
+      propMask: texture2D(gl, propMask),
+      shade0F: texture2D(gl, s0f),
+      shade0N: texture2D(gl, s0n),
+      shade1F: texture2D(gl, s1f),
+      shade1N: texture2D(gl, s1n),
+    };
+    [...roomImg, ...hearthImg, ...propImg, backdrop, roomMask, frost, hearthMask, propMask, s0f, s0n, s1f, s1n].forEach((b) =>
+      b.close?.()
+    );
+    // Let the flames establish themselves before the first frame is shown
+    for (let i = 0; i < 70; i++) this.fireSim.step(1 / 60, this.state, 0);
     this.assetsReady = true;
-    this._updateCoverTransform();
-  }
-
-  _shadeSprite(img, shadeFn) {
-    const c = document.createElement('canvas');
-    c.width = img.naturalWidth || img.width;
-    c.height = img.naturalHeight || img.height;
-    const g = c.getContext('2d');
-    g.drawImage(img, 0, 0);
-    g.globalCompositeOperation = 'source-atop';
-    shadeFn(g, c.width, c.height);
-    g.globalCompositeOperation = 'source-over';
-    return c;
-  }
-
-  _buildShadedSprites() {
-    // 1. Pre-bake dark midnight chalet lighting strictly onto opaque cabin pixels (source-atop preserves transparent windows & firebox!)
-    this.shaded.darkChalet = this._shadeSprite(this.images.scene, (g, w, h) => {
-      const fb = this.metrics.firebox;
-      const cx = fb.cx * w;
-      const cy = (fb.y + fb.h * 0.62) * h;
-
-      // Rich nocturnal multiply lighting radiating from the Malm fireplace across the chalet
-      g.globalCompositeOperation = 'source-atop';
-      const roomLight = g.createRadialGradient(cx, cy, w * 0.06, cx, cy - h * 0.04, w * 0.64);
-      roomLight.addColorStop(0.0, 'rgba(32, 16, 8, 0.06)');
-      roomLight.addColorStop(0.24, 'rgba(20, 10, 6, 0.30)');
-      roomLight.addColorStop(0.52, 'rgba(12, 7, 5, 0.64)');
-      roomLight.addColorStop(0.80, 'rgba(7, 4, 3, 0.84)');
-      roomLight.addColorStop(1.0, 'rgba(4, 2, 2, 0.92)');
-      g.fillStyle = roomLight;
-      g.fillRect(0, 0, w, h);
-
-      // Dim the bright overhead chandelier at top center so the fire owns the room (full-canvas rect avoids any horizontal seam)
-      const chand = g.createRadialGradient(w * 0.50, h * 0.02, w * 0.01, w * 0.50, h * 0.03, w * 0.21);
-      chand.addColorStop(0, 'rgba(8, 5, 4, 0.74)');
-      chand.addColorStop(0.55, 'rgba(10, 6, 4, 0.34)');
-      chand.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      g.fillStyle = chand;
-      g.fillRect(0, 0, w, h);
-
-      // Deep A-frame left/right corner shadows & ceiling darkness
-      const leftWall = g.createLinearGradient(0, 0, w * 0.34, 0);
-      leftWall.addColorStop(0, 'rgba(3, 2, 1, 0.68)');
-      leftWall.addColorStop(1, 'rgba(3, 2, 1, 0)');
-      g.fillStyle = leftWall;
-      g.fillRect(0, 0, w * 0.34, h);
-
-      const rightWall = g.createLinearGradient(w, 0, w * 0.66, 0);
-      rightWall.addColorStop(0, 'rgba(3, 2, 1, 0.68)');
-      rightWall.addColorStop(1, 'rgba(3, 2, 1, 0)');
-      g.fillStyle = rightWall;
-      g.fillRect(w * 0.66, 0, w * 0.34, h);
-    });
-
-    // 2. Deep charred wood contrast so glowing fluid flames wrap dramatically around dark logs
-    const charLog = (img, darkness) =>
-      this._shadeSprite(img, (g, w, h) => {
-        const grad = g.createLinearGradient(0, 0, 0, h);
-        grad.addColorStop(0, `rgba(14, 7, 4, ${darkness})`);
-        grad.addColorStop(0.62, `rgba(26, 11, 5, ${(darkness * 0.85).toFixed(3)})`);
-        grad.addColorStop(1, 'rgba(92, 24, 4, 0.36)');
-        g.fillStyle = grad;
-        g.fillRect(0, 0, w, h);
-      });
-
-    this.shaded.logBack = charLog(this.images.logBack, 0.72);
-    this.shaded.logLeft = charLog(this.images.logLeft, 0.58);
-    this.shaded.logRight = charLog(this.images.logRight, 0.62);
-
-    // 3. Floating book (left of hearth): firelit warm right side, deep twilight shadow on left edge
-    this.shaded.floatingBook = this._shadeSprite(this.images.floatingBook, (g, w, h) => {
-      const grad = g.createLinearGradient(0, 0, w, h * 0.2);
-      grad.addColorStop(0, 'rgba(8, 5, 3, 0.74)');
-      grad.addColorStop(0.55, 'rgba(18, 10, 6, 0.48)');
-      grad.addColorStop(1, 'rgba(54, 24, 6, 0.22)');
-      g.fillStyle = grad;
-      g.fillRect(0, 0, w, h);
-
-      // Warm amber firelight sheen strictly clipped inside the book's exact pixel silhouette
-      const rim = g.createRadialGradient(w * 0.88, h * 0.52, w * 0.04, w * 0.78, h * 0.52, w * 0.52);
-      rim.addColorStop(0, 'rgba(255, 146, 48, 0.24)');
-      rim.addColorStop(1, 'rgba(255, 92, 16, 0)');
-      g.fillStyle = rim;
-      g.fillRect(0, 0, w, h);
-    });
-
-    // 4. Floating plaid chair (right of hearth): firelit warm left side, deep nocturnal shadow on far right
-    this.shaded.floatingChair = this._shadeSprite(this.images.floatingChair, (g, w, h) => {
-      const grad = g.createLinearGradient(0, h * 0.2, w, h * 0.1);
-      grad.addColorStop(0, 'rgba(42, 18, 6, 0.24)');
-      grad.addColorStop(0.48, 'rgba(16, 9, 5, 0.56)');
-      grad.addColorStop(1, 'rgba(5, 3, 2, 0.82)');
-      g.fillStyle = grad;
-      g.fillRect(0, 0, w, h);
-
-      // Under-seat occlusion shadow
-      const bot = g.createLinearGradient(0, h * 0.65, 0, h);
-      bot.addColorStop(0, 'rgba(0, 0, 0, 0)');
-      bot.addColorStop(1, 'rgba(5, 2, 1, 0.58)');
-      g.fillStyle = bot;
-      g.fillRect(0, h * 0.65, w, h * 0.35);
-
-      // Warm amber firelight highlight strictly clipped inside the chair's exact pixel silhouette
-      const rim = g.createRadialGradient(w * 0.08, h * 0.56, w * 0.04, w * 0.18, h * 0.56, w * 0.48);
-      rim.addColorStop(0, 'rgba(255, 136, 40, 0.26)');
-      rim.addColorStop(1, 'rgba(255, 82, 14, 0)');
-      g.fillStyle = rim;
-      g.fillRect(0, 0, w, h);
-    });
+    this.canvas.classList.add('is-live');
   }
 
   resize() {
     const rect = this.canvas.getBoundingClientRect();
     this.vw = Math.max(1, rect.width || window.innerWidth);
     this.vh = Math.max(1, rect.height || window.innerHeight);
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-
-    this.canvas.width = Math.round(this.vw * this.dpr);
-    this.canvas.height = Math.round(this.vh * this.dpr);
-    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const wanted = Math.min(window.devicePixelRatio || 1, 2);
+    const cap = Math.sqrt(MAX_PIXELS / (this.vw * this.vh));
+    this.dpr = Math.min(wanted, cap) * this.renderScale;
+    const w = Math.max(1, Math.round(this.vw * this.dpr));
+    const h = Math.max(1, Math.round(this.vh * this.dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h || !this.targets) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      if (this.gl) this._buildTargets(w, h);
+    }
     this._updateCoverTransform();
   }
 
-  _updateCoverTransform() {
-    const iw = this.metrics.imageWidth || 1600;
-    const ih = this.metrics.imageHeight || 900;
-    this.scale = Math.max(this.vw / iw, this.vh / ih);
-    this.offsetX = (this.vw - iw * this.scale) * 0.5;
-    // Slight vertical anchor keeps the Malm hearth richly centered across tall & wide screens
-    this.offsetY = (this.vh - ih * this.scale) * 0.54;
+  _buildTargets(w, h) {
+    const gl = this.gl;
+    if (this.targets) {
+      freeTarget(gl, this.targets.hdr);
+      freeTarget(gl, this.targets.sky);
+      freeTarget(gl, this.targets.curtains);
+      this.targets.bloom.forEach((t) => freeTarget(gl, t));
+    }
+    const bloom = [];
+    for (let i = 1; i <= BLOOM_LEVELS; i++) {
+      bloom.push(makeTarget(gl, Math.max(2, w >> i), Math.max(2, h >> i)));
+    }
+    this.targets = {
+      hdr: makeTarget(gl, w, h),
+      sky: makeTarget(gl, Math.max(2, Math.ceil(w / 1.5)), Math.max(2, Math.ceil(h / 1.5))),
+      curtains: makeTarget(gl, Math.max(2, Math.ceil(w / 4)), Math.max(2, Math.ceil(h / 4))),
+      bloom,
+    };
   }
+
+  _updateCoverTransform() {
+    const { imageWidth: iw, imageHeight: ih } = this.metrics;
+    // A whisper of overscan gives the parallax room to move
+    // and in portrait the hearth is lifted clear of the controls
+    const portrait = this.vh / this.vw > 1.2;
+    this.scale = Math.max(this.vw / iw, this.vh / ih) * (portrait ? 1.0795 : 1.018);
+    this.offsetX = (this.vw - iw * this.scale) * 0.5;
+    this.offsetY = (this.vh - ih * this.scale) * (portrait ? 0.9 : 0.54);
+    // On narrow screens the balloon drifts in from the side so the whole picture stays in view
+    const left = -this.offsetX / this.scale + 8;
+    const need = left - (this.floatingProps.balloon.u * iw - 72);
+    this.balloonFit = left > 586 && need < 60 ? { shift: need / iw, scale: 0.88 } : { shift: 0, scale: 1 };
+  }
+
+  // ------------------------------------------------------------------ coordinates & interaction
 
   imageToCanvas(u, v) {
     return {
@@ -361,58 +287,41 @@ export class FireplaceRenderer {
     };
   }
 
-  getFireboxRect() {
-    const fb = this.metrics.firebox;
-    const tl = this.imageToCanvas(fb.x, fb.y);
-    return {
-      x: tl.x,
-      y: tl.y,
-      w: fb.w * this.metrics.imageWidth * this.scale,
-      h: fb.h * this.metrics.imageHeight * this.scale,
-    };
-  }
-
-  isPointInFirebox(clientX, clientY, pad = 0.025) {
+  _clientToImage(clientX, clientY) {
     const rect = this.canvas.getBoundingClientRect();
-    const px = clientX - rect.left;
-    const py = clientY - rect.top;
-    const { u, v } = this.canvasToImage(px, py);
-    const fb = this.metrics.firebox;
-    return (
-      u >= fb.x - pad &&
-      u <= fb.x + fb.w + pad &&
-      v >= fb.y - pad &&
-      v <= fb.y + fb.h + pad * 0.9
-    );
+    return this.canvasToImage(clientX - rect.left, clientY - rect.top);
   }
 
-  _getFloatingPropBox(key) {
-    const prop = this.floatingProps[key];
-    const img = key === 'book' ? this.images.floatingBook : this.images.floatingChair;
-    if (!prop || !img) return null;
-    const bobV = Math.sin(this.time * prop.bobSpeed + prop.phase) * prop.bobAmp - prop.impulse * 0.022;
-    const center = this.imageToCanvas(prop.u, prop.v + bobV);
-    const w = this.metrics.imageWidth * prop.widthFrac * this.scale;
-    const h = w * (img.height / img.width);
-    const angle = Math.sin(this.time * prop.bobSpeed * 0.72 + prop.phase * 1.3) * prop.tiltAmp + prop.spinImpulse * 0.14;
-    return { x: center.x, y: center.y, w, h, angle, bobV, prop, img };
+  isPointInFirebox(clientX, clientY, pad = 0.02) {
+    const { u, v } = this._clientToImage(clientX, clientY);
+    const fb = this.metrics.firebox;
+    return u >= fb.x - pad && u <= fb.x + fb.w + pad && v >= fb.y - pad && v <= fb.y + fb.h + pad;
+  }
+
+  /** Current offset of a levitating prop in plate fractions, plus its tilt. */
+  _propPose(key) {
+    const p = this.floatingProps[key];
+    const bob = Math.sin(this.time * p.bobSpeed + p.phase) * p.bobAmp - p.impulse * 0.022;
+    const angle = Math.sin(this.time * p.bobSpeed * 0.72 + p.phase * 1.3) * p.tiltAmp + p.spinImpulse * 0.14;
+    const sway = Math.sin(this.time * p.bobSpeed * 0.43 + p.phase * 2.1) * (p.swayAmp ?? 0.0016);
+    if (key !== 'balloon') return { bob, angle, sway, scale: 1 };
+    return { bob, angle, sway: sway + this.balloonFit.shift, scale: this.balloonFit.scale };
   }
 
   isPointOnFloatingProp(clientX, clientY) {
-    const rect = this.canvas.getBoundingClientRect();
-    const px = clientX - rect.left;
-    const py = clientY - rect.top;
-    for (const key of ['book', 'chair']) {
-      const box = this._getFloatingPropBox(key);
-      if (!box) continue;
-      if (
-        px >= box.x - box.w * 0.46 &&
-        px <= box.x + box.w * 0.46 &&
-        py >= box.y - box.h * 0.46 &&
-        py <= box.y + box.h * 0.46
-      ) {
-        return key;
-      }
+    if (!this.man) return null;
+    const { u, v } = this._clientToImage(clientX, clientY);
+    for (const key of ['book', 'chair', 'balloon']) {
+      const { box, hit: [x0, y0, x1, y1] } = this.man.props[key];
+      const { bob, sway, scale } = this._propPose(key);
+      // Undo the pose: props move, and scale about the middle of their sprite
+      const bx = (box[0] + box[2]) / 2;
+      const by = (box[1] + box[3]) / 2;
+      const x = ((u - sway) * 1600 - bx) / scale + bx;
+      const y = ((v - bob) * 900 - by) / scale + by;
+      const mx = (x1 - x0) * 0.06;
+      const my = (y1 - y0) * 0.05;
+      if (x > x0 + mx && x < x1 - mx && y > y0 + my && y < y1 - my) return key;
     }
     return null;
   }
@@ -423,29 +332,19 @@ export class FireplaceRenderer {
     const prop = this.floatingProps[key];
     prop.impulse = Math.min(1.4, prop.impulse + 0.95);
     prop.spinImpulse = (Math.random() < 0.5 ? -1 : 1) * 0.9;
-
-    const box = this._getFloatingPropBox(key);
-    if (box) {
-      const { u, v } = this.canvasToImage(box.x, box.y);
-      for (let i = 0; i < 14; i++) {
-        const ang = (Math.PI * 2 * i) / 14 + (Math.random() - 0.5) * 0.4;
-        const speed = 0.032 + Math.random() * 0.048;
-        this.sparks.push({
-          u: u + Math.cos(ang) * 0.015,
-          v: v + Math.sin(ang) * 0.015,
-          vu: Math.cos(ang) * speed,
-          vv: Math.sin(ang) * speed - 0.035,
-          size: 1.4 + Math.random() * 1.9,
-          life: 0,
-          maxLife: 0.75 + Math.random() * 0.65,
-          hue: 32 + Math.random() * 24,
-          drag: 0.95,
-          buoyancy: 0.03,
-          prevU: u,
-          prevV: v,
-          wobblePhase: Math.random() * Math.PI * 2,
-        });
-      }
+    const pose = this._propPose(key);
+    const u = prop.u + pose.sway;
+    const v = prop.v + pose.bob;
+    for (let i = 0; i < 16; i++) {
+      const ang = (Math.PI * 2 * i) / 16 + (Math.random() - 0.5) * 0.4;
+      const speed = 0.028 + Math.random() * 0.045;
+      this._addSpark(u + Math.cos(ang) * 0.018, v + Math.sin(ang) * 0.024, Math.cos(ang) * speed, Math.sin(ang) * speed - 0.035, {
+        size: 0.9 + Math.random() * 0.9,
+        maxLife: 0.8 + Math.random() * 0.8,
+        hue: 34 + Math.random() * 20,
+        drag: 0.95,
+        buoyancy: 0.03,
+      });
     }
     return key;
   }
@@ -464,826 +363,493 @@ export class FireplaceRenderer {
     return this.stokeBoost;
   }
 
-  tossSparks(clientX, clientY, force = false) {
-    const rect = this.canvas.getBoundingClientRect();
-    const px = clientX - rect.left;
-    const py = clientY - rect.top;
-    const inBox = this.isPointInFirebox(clientX, clientY, 0.03);
-    if (!inBox && !force) return false;
-
+  _stoke(u, v, count, boost, power) {
     const fb = this.metrics.firebox;
-    let { u, v } = this.canvasToImage(px, py);
-    u = clamp(u, fb.x + 0.015, fb.x + fb.w - 0.015);
-    v = clamp(v, fb.y + 0.02, fb.y + fb.h - 0.01);
+    this.fireSim?.injectStokeBurst((u - fb.x) / fb.w, (v - fb.y) / fb.h, power);
+    this._spawnSparkBurst(u, v, count);
+    this.stokeBoost = Math.min(1, this.stokeBoost + boost);
+    // The flue carries it up and out: a moment later the northern lights answer
+    this.auroraSurge = Math.min(1.6, this.auroraSurge + 0.55);
+  }
 
-    const normX = (u - fb.x) / fb.w;
-    const normY = (v - fb.y) / fb.h;
-    this.fireSim.injectStokeBurst(normX, normY, 1.05);
-
-    this._spawnSparkBurst(u, v, 36 + Math.floor(Math.random() * 18));
-    this.stokeBoost = Math.min(1, this.stokeBoost + 0.58);
+  tossSparks(clientX, clientY, force = false) {
+    if (!force && !this.isPointInFirebox(clientX, clientY, 0.025)) return false;
+    const fb = this.metrics.firebox;
+    const p = this._clientToImage(clientX, clientY);
+    const u = clamp(p.u, fb.x + 0.03, fb.x + fb.w - 0.03);
+    const v = clamp(p.v, fb.y + 0.06, fb.y + fb.h - 0.02);
+    this._stoke(u, v, 36 + Math.floor(Math.random() * 18), 0.58, 1.05);
     return true;
   }
 
   stokeCenter() {
     const fb = this.metrics.firebox;
-    this.fireSim.injectStokeBurst(0.5 + (Math.random() - 0.5) * 0.16, 0.72, 1.15);
-    this._spawnSparkBurst(fb.cx + (Math.random() - 0.5) * 0.04, fb.bottomY - 0.045, 42);
-    this.stokeBoost = Math.min(1, this.stokeBoost + 0.65);
+    this._stoke(fb.cx + (Math.random() - 0.5) * 0.04, fb.bottomY - 0.05, 42, 0.65, 1.15);
   }
 
-  _spawnSparkBurst(originU, originV, count) {
+  // ------------------------------------------------------------------ particles
+
+  _addSpark(u, v, vu, vv, o) {
+    this.sparks.push({ u, v, vu, vv, life: 0, inside: false, wobble: Math.random() * 6.283, inv: 0.215, ...o });
+    if (this.sparks.length > 380) this.sparks.splice(0, this.sparks.length - 380);
+  }
+
+  _spawnSparkBurst(u, v, count) {
     for (let i = 0; i < count; i++) {
-      const spread = (Math.random() - 0.5) * 1.15;
-      const isHero = i < 9;
-      this.sparks.push({
-        u: originU + (Math.random() - 0.5) * 0.024,
-        v: originV + (Math.random() - 0.5) * 0.016,
-        vu: spread * (isHero ? 0.14 : 0.095) + this.state.draftLean * 0.025,
-        vv: -(isHero ? 0.14 + Math.random() * 0.18 : 0.07 + Math.random() * 0.14),
-        size: isHero ? 2.0 + Math.random() * 1.8 : 0.9 + Math.random() * 1.5,
-        life: 0,
-        maxLife: isHero ? 1.1 + Math.random() * 1.25 : 0.55 + Math.random() * 0.95,
-        hue: 22 + Math.random() * 32,
-        drag: 0.94 + Math.random() * 0.04,
-        buoyancy: 0.06 + Math.random() * 0.09,
-        prevU: originU,
-        prevV: originV,
-        wobblePhase: Math.random() * Math.PI * 2,
-      });
+      const hero = i < 10;
+      this._addSpark(
+        u + (Math.random() - 0.5) * 0.024,
+        v + (Math.random() - 0.5) * 0.016,
+        (Math.random() - 0.5) * (hero ? 0.16 : 0.1) + this.state.draftLean * 0.025,
+        -(hero ? 0.14 + Math.random() * 0.2 : 0.07 + Math.random() * 0.15),
+        {
+          size: hero ? 1.0 + Math.random() * 0.7 : 0.45 + Math.random() * 0.6,
+          maxLife: hero ? 1.1 + Math.random() * 1.4 : 0.6 + Math.random(),
+          hue: 26 + Math.random() * 28,
+          drag: 0.94 + Math.random() * 0.04,
+          buoyancy: 0.06 + Math.random() * 0.09,
+          inside: !hero && Math.random() < 0.6,
+          inv: hero ? 0.23 + Math.random() * 0.05 : 0.215,
+        }
+      );
     }
-    if (this.sparks.length > 360) {
-      this.sparks.splice(0, this.sparks.length - 360);
-    }
+  }
+
+  _createRoomEmber(anywhere = false) {
+    const fb = this.metrics.firebox;
+    const near = Math.random();
+    return {
+      u: anywhere ? 0.08 + Math.random() * 0.84 : fb.cx + (Math.random() - 0.5) * fb.w * 0.9,
+      v: anywhere ? Math.random() * 0.95 : fb.topY + 0.04 + Math.random() * 0.1,
+      vu: (Math.random() - 0.5) * 0.028,
+      vv: -(0.018 + Math.random() * 0.045),
+      life: anywhere ? Math.random() : 0,
+      maxLife: 5 + Math.random() * 8,
+      phase: Math.random() * 6.283,
+      hue: 18 + Math.random() * 30,
+      // A few drift close to the lens and melt into bokeh
+      inv: near > 0.86 ? 0.42 + Math.random() * 0.5 : 0.19 + Math.random() * 0.12,
+      size: 0.55 + Math.random() * 0.65,
+    };
+  }
+
+  _createMote() {
+    return {
+      u: 0.12 + Math.random() * 0.76,
+      v: 0.2 + Math.random() * 0.75,
+      phase: Math.random() * 6.283,
+      speed: 0.4 + Math.random() * 0.8,
+      size: 0.35 + Math.random() * 0.5,
+      inv: 0.18 + Math.random() * 0.2,
+    };
   }
 
   step(dt) {
-    const clampedDt = Math.min(dt, 0.05);
-    this.time += clampedDt;
-
-    // Smooth preset morphing (~1.6s transition)
-    const blend = 1 - Math.exp(-clampedDt * 2.1);
-    lerpPresetState(this.state, this.targetPreset, blend);
-
-    // Decay interactive stoke boost gracefully
-    this.stokeBoost *= Math.exp(-clampedDt * 0.85);
-    if (this.stokeBoost < 0.004) this.stokeBoost = 0;
-
-    // Advance real-time advected fluid fire simulation
-    this.fireSim.step(clampedDt, this.state, this.stokeBoost);
-
-    // Decay gentle levitation bounce on floating book & chair
-    for (const key of ['book', 'chair']) {
-      const p = this.floatingProps[key];
-      p.impulse *= Math.exp(-clampedDt * 2.6);
-      p.spinImpulse *= Math.exp(-clampedDt * 2.9);
-      if (p.impulse < 0.002) p.impulse = 0;
-      if (Math.abs(p.spinImpulse) < 0.002) p.spinImpulse = 0;
-    }
-
-    // Drift suspended firebox micro-sparks
-    const heat = this.state.fireIntensity + this.stokeBoost * 0.45;
-    for (let i = 0; i < this.fireboxMotes.length; i++) {
-      const m = this.fireboxMotes[i];
-      m.ry -= m.speed * (0.72 + heat * 0.35) * clampedDt;
-      m.rx += Math.sin(this.time * 2.4 + m.phase) * m.drift * clampedDt;
-      if (m.ry < 0.06) {
-        m.ry = 0.88 + Math.random() * 0.10;
-        m.rx = (Math.random() - 0.5) * 0.84;
-      }
-      if (m.rx < -0.52) m.rx = 0.50;
-      if (m.rx > 0.52) m.rx = -0.50;
-    }
-
-    this._updateSnow(clampedDt);
-    this._updateAmbientFireSparks(clampedDt);
-    this._updateSparks(clampedDt);
-    this._updateRoomEmbers(clampedDt);
-  }
-
-  _updateSnow(dt) {
+    const d = Math.min(dt, 0.05);
+    this.time += d;
+    this._adaptQuality();
+    lerpPresetState(this.state, this.targetPreset, 1 - Math.exp(-d * 2.1));
     const s = this.state;
-    const vxBase = Math.sin(s.windAngle) * s.snowSpeed * 0.16;
-    const vyBase = Math.cos(s.windAngle) * s.snowSpeed * 0.12 + 0.025;
-    const active = Math.round(s.snowCount);
 
-    for (let i = 0; i < this.snowflakes.length; i++) {
-      const f = this.snowflakes[i];
-      if (i > active) continue;
-      const sway = Math.sin(this.time * 1.4 + f.driftPhase) * f.driftAmp * (1 - s.snowStreak * 0.65);
-      f.u += (vxBase * f.speedMul + sway) * dt;
-      f.v += vyBase * f.speedMul * dt;
+    this.stokeBoost *= Math.exp(-d * 0.85);
+    if (this.stokeBoost < 0.004) this.stokeBoost = 0;
+    if (this.assetsReady) this.fireSim.step(d, s, this.stokeBoost);
 
-      if (f.v > 0.84) {
-        f.v = 0.02;
-        f.u = 0.14 + Math.random() * 0.72;
-      }
-      if (f.u > 0.89) f.u = 0.13;
-      if (f.u < 0.11) f.u = 0.87;
+    this.snowFall += d * (0.22 + s.snowSpeed * 0.55);
+    this.snowDrift += d * Math.sin(s.windAngle) * s.snowSpeed * 1.9;
+    this.auroraSurge *= Math.exp(-d * 0.32);
+    this._surge = (this._surge || 0) + (this.auroraSurge - (this._surge || 0)) * (1 - Math.exp(-d * 1.1));
+    this.auroraPhase += d * (0.35 + s.auroraSpeed * 0.75 + this._surge * 0.8);
+
+    const m = this.meteor;
+    if (m.life > 0) {
+      m.life = m.life + d * 1.25 >= 1 ? 0 : m.life + d * 1.25;
+    } else if ((m.wait -= d) < 0) {
+      Object.assign(m, { life: 0.01, x: 380 + Math.random() * 700, y: 150 + Math.random() * 170, wait: 22 + Math.random() * 45 });
+      m.angle = Math.random() < 0.5 ? 0.35 + Math.random() * 0.4 : Math.PI - 0.35 - Math.random() * 0.4;
     }
+
+    for (const p of Object.values(this.floatingProps)) {
+      p.impulse *= Math.exp(-d * 2.6);
+      p.spinImpulse *= Math.exp(-d * 2.9);
+    }
+
+    // The camera breathes
+    const k = 1 - Math.exp(-d * 2.2);
+    const drift = this.calm ? 0 : 1;
+    const wantX = drift * (this.pointer.x * 0.05 + Math.sin(this.time * 0.11) * 0.018);
+    const wantZ = drift * (-this.pointer.y * 0.022 + Math.sin(this.time * 0.083 + 1) * 0.008);
+    this.cam.x += (wantX - this.cam.x) * k;
+    this.cam.z += (wantZ - this.cam.z) * k;
+
+    this._stepSparks(d);
+    this._stepEmbers(d);
   }
 
-  _updateAmbientFireSparks(dt) {
+  _stepSparks(dt) {
     const s = this.state;
     const heat = s.fireIntensity + this.stokeBoost * 0.52;
-    // Continuous fine firebox sparks rising from hot embers
-    const sparkProb = (s.fireboxSparkRate + this.stokeBoost * 24) * dt;
-    const spawns = Math.floor(sparkProb) + (Math.random() < sparkProb % 1 ? 1 : 0);
+    const want = (s.fireboxSparkRate * 1.3 + this.stokeBoost * 24) * dt;
     const fb = this.metrics.firebox;
-    for (let i = 0; i < spawns; i++) {
-      if (this.sparks.length > 340) break;
-      const su = fb.cx + (Math.random() - 0.5) * fb.w * 0.56;
-      const sv = fb.bottomY - 0.028 - Math.random() * 0.04;
-      this.sparks.push({
-        u: su,
-        v: sv,
-        vu: (Math.random() - 0.5) * 0.026 + s.draftLean * 0.02,
-        vv: -(0.048 + Math.random() * 0.082) * (0.85 + heat * 0.25),
-        size: 0.85 + Math.random() * 1.25,
-        life: 0,
-        maxLife: 0.65 + Math.random() * 1.15,
-        hue: 26 + Math.random() * 28,
-        drag: 0.985,
-        buoyancy: 0.022,
-        prevU: su,
-        prevV: sv,
-        wobblePhase: Math.random() * Math.PI * 2,
-      });
+    for (let n = Math.floor(want) + (Math.random() < want % 1 ? 1 : 0); n > 0; n--) {
+      this._addSpark(
+        fb.cx + (Math.random() - 0.5) * fb.w * 0.66,
+        fb.bottomY - 0.03 - Math.random() * 0.06,
+        (Math.random() - 0.5) * 0.03 + s.draftLean * 0.02,
+        -(0.06 + Math.random() * 0.1) * (0.85 + heat * 0.25),
+        {
+          size: 0.32 + Math.random() * 0.5,
+          maxLife: 0.7 + Math.random() * 1.2,
+          hue: 26 + Math.random() * 26,
+          drag: 0.985,
+          buoyancy: 0.03,
+          inside: Math.random() < 0.92,
+        }
+      );
     }
-  }
-
-  _updateSparks(dt) {
     for (let i = this.sparks.length - 1; i >= 0; i--) {
-      const sp = this.sparks[i];
-      sp.life += dt / sp.maxLife;
-      if (sp.life >= 1) {
+      const p = this.sparks[i];
+      p.life += dt / p.maxLife;
+      if (p.life >= 1) {
         this.sparks.splice(i, 1);
         continue;
       }
-      sp.prevU = sp.u;
-      sp.prevV = sp.v;
-      const swirl = Math.sin(this.time * 7.5 + sp.wobblePhase + sp.life * 8) * 0.055;
-      sp.vu = sp.vu * Math.pow(sp.drag, dt * 60) + (swirl + this.state.draftLean * 0.04) * dt;
-      sp.vv = sp.vv * Math.pow(0.97, dt * 60) - sp.buoyancy * dt + 0.03 * dt;
-      sp.u += sp.vu * dt;
-      sp.v += sp.vv * dt;
+      const swirl = Math.sin(this.time * 7.5 + p.wobble + p.life * 8) * 0.11;
+      p.vu = p.vu * Math.pow(p.drag, dt * 60) + (swirl + s.draftLean * 0.04) * dt;
+      p.vv = p.vv * Math.pow(0.97, dt * 60) - p.buoyancy * dt + 0.03 * dt;
+      p.u += p.vu * dt;
+      p.v += p.vv * dt;
     }
   }
 
-  _updateRoomEmbers(dt) {
-    const activeCount = Math.min(this.roomEmbers.length, Math.round(this.roomEmbers.length * (this.state.roomEmberDensity / 1.35)));
-    for (let i = 0; i < this.roomEmbers.length; i++) {
-      const e = this.roomEmbers[i];
+  _stepEmbers(dt) {
+    const active = this._activeEmbers();
+    this.roomEmbers.forEach((e, i) => {
       e.life += dt / e.maxLife;
-      if (e.life >= 1 || e.v < -0.05 || e.u < 0.04 || e.u > 0.96) {
-        if (i < activeCount) {
-          this.roomEmbers[i] = this._createRoomEmber(false);
-        }
-        continue;
+      if (e.life >= 1 || e.v < -0.05 || e.u < 0.02 || e.u > 0.98) {
+        if (i < active) this.roomEmbers[i] = this._createRoomEmber(false);
+        return;
       }
-      const sway = Math.sin(this.time * 1.15 + e.phase) * 0.018;
-      e.u += (e.vu + sway + this.state.draftLean * 0.01) * dt;
+      e.u += (e.vu + Math.sin(this.time * 1.15 + e.phase) * 0.018 + this.state.draftLean * 0.01) * dt;
       e.v += e.vv * dt;
+    });
+    for (const m of this.motes) {
+      m.u += (Math.sin(this.time * 0.21 * m.speed + m.phase) * 0.004 + 0.0012) * dt;
+      m.v += (Math.cos(this.time * 0.17 * m.speed + m.phase * 2) * 0.005 - 0.001) * dt;
+      if (m.u > 0.9) m.u = 0.1;
+      if (m.v < 0.15) m.v = 0.95;
     }
+  }
+
+  _activeEmbers() {
+    return Math.min(this.roomEmbers.length, Math.round(this.roomEmbers.length * (this.state.roomEmberDensity / 1.35)));
+  }
+
+  _push(u, v, r, soft, dx, dy, inv, inside, color) {
+    if (this.particleCount >= MAX_PARTICLES) return;
+    this.particleData.set([u * 1600, v * 900, r, soft, dx, dy, inv, inside ? 1 : 0, ...color], this.particleCount++ * 11);
+  }
+
+  _gatherParticles(light) {
+    this.particleCount = 0;
+    const shutter = 1 / 45;
+    for (const p of this.sparks) {
+      const fade = Math.pow(1 - p.life, 1.25) * Math.min(1, p.life * 14);
+      this._push(p.u, p.v, p.size * 1.35, 0, p.vu * 1600 * shutter, p.vv * 900 * shutter, p.inv, p.inside, emberColor(p.hue - p.life * 16, 34 * fade));
+    }
+    const density = this.state.roomEmberDensity;
+    // Large out-of-focus embers fade as they pass the balloon: over the picture they read as smudges
+    const balloon = this._propPose('balloon');
+    const [x0, y0, x1, y1] = this.man.props.balloon.hit;
+    const clearOfPicture = (e, r) => {
+      const slide = 1132 * (e.inv - 1 / 4.4);      // parallax between the ember and the balloon
+      const du = Math.abs(e.u * 1600 - this.cam.x * slide - (x0 + x1) / 2 - balloon.sway * 1600) - (x1 - x0) / 2;
+      const dv = Math.abs(e.v * 900 + this.cam.z * slide - (y0 + y1) / 2 - balloon.bob * 900) - (y1 - y0) / 2;
+      return clamp((Math.max(du, dv) - r) / 24, 0, 1);
+    };
+    this.roomEmbers.slice(0, this._activeEmbers()).forEach((e) => {
+      const fade = Math.min(1, e.life * 6) * Math.min(1, (1 - e.life) * 2.5);
+      const glow = fade * (0.6 + 0.4 * Math.sin(this.time * 5.2 + e.phase)) * clamp(0.5 + density * 0.4, 0, 1);
+      const coc = Math.max(0, e.inv - 0.32) * 26;
+      const r = e.size * (e.inv / 0.21) * 1.25 + coc;
+      const show = coc > 0 ? clearOfPicture(e, r) : 1;
+      this._push(e.u, e.v, r, clamp(coc / 3, 0, 1), 0, 0, e.inv, false, emberColor(e.hue, (22 * glow * show) / (1 + coc * coc * 1.1)));
+    });
+    // Dust only shows where moonlight or firelight finds it
+    for (const m of this.motes) {
+      const beam = clamp(1 - Math.abs(m.u - (0.26 + (1 - m.v) * -0.1 + 0.3)) * 2.4, 0, 1) * clamp((m.v - 0.3) * 2, 0, 1);
+      const fire = clamp(1 - Math.hypot((m.u - 0.5) * 1.8, m.v - 0.68) * 2.1, 0, 1);
+      const tw = 0.55 + 0.45 * Math.sin(this.time * m.speed * 1.7 + m.phase * 3);
+      const c = [
+        (light.moon * 0.35 * beam + light.fire * 0.42 * fire) * tw,
+        (light.moon * 0.45 * beam + light.fire * 0.2 * fire) * tw,
+        (light.moon * 0.65 * beam + light.fire * 0.07 * fire) * tw,
+      ];
+      this._push(m.u, m.v, m.size, 0, 0, 0, m.inv, false, c);
+    }
+    // The book sheds a little gold as it turns its pages
+    const pose = this._propPose('book');
+    for (let i = 0; i < 9; i++) {
+      const c = (this.time * 0.13 + i * 0.111) % 1;
+      const u = 0.31 + pose.sway + Math.sin(this.time * 0.6 + i * 2.3) * 0.022 + (i % 3) * 0.008 - 0.008;
+      const v = 0.632 + pose.bob - 0.02 - c * 0.15;
+      this._push(u, v, 0.62 + (i % 2) * 0.28, 0, 0, 0, 0.235, false, emberColor(46, Math.sin(c * Math.PI) * (4 + this._surge * 6)));
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+
+  /** Drop resolution a notch when the GPU cannot hold a smooth frame. */
+  _adaptQuality() {
+    const now = performance.now();
+    const ms = now - (this._lastFrameAt ?? now);     // wall clock: the simulation step is clamped
+    this._lastFrameAt = now;
+    if (!this.assetsReady || document.hidden || ms > 1000) return;
+    this._frameMs += (ms - this._frameMs) * 0.06;
+    this._sinceScale += ms / 1000;
+    if (this._sinceScale < 2.5) return;
+    this._sinceScale = 0;
+    const last = this._lastDrop;
+    if (last && this._frameMs > last.ms * 0.93) {
+      // Fewer pixels bought nothing: the display itself is capped (battery saver, 30 Hz), so stay sharp
+      this.renderScale = last.scale;
+      this._adaptDone = true;
+      this._lastDrop = null;
+      this.resize();
+      return;
+    }
+    this._lastDrop = null;
+    if (this._adaptDone || this._frameMs < 24 || this.renderScale <= 0.5) return;
+    this._lastDrop = { ms: this._frameMs, scale: this.renderScale };
+    this.renderScale = Math.max(0.5, this.renderScale * 0.8);
+    this.resize();
+  }
+
+  /** What each baked light layer is worth right now. */
+  _lights() {
+    const s = this.state;
+    const f = this.fireSim.flicker;
+    const fire = (0.12 + 0.86 * Math.pow(s.fireIntensity, 1.25)) * s.hearthGlowIntensity * (1 + this.stokeBoost * 0.55);
+    const height = 0.7 + 0.32 * s.flameHeight;
+    const [ar, ag, ab] = this._auroraTint();
+    const surge = 1 + (this._surge || 0);
+    const breathe = 0.9 + 0.1 * Math.sin(this.auroraPhase * 0.9);
+    const sky = s.skyFill;
+    const glow = s.auroraIntensity * s.auroraIntensity * 1.5 * surge * breathe;
+    return {
+      fire,
+      moon: s.moonlight,
+      coals: [1, 1.35, 1.7].map((v) => v * 6.8 * s.emberBedGlow * s.emberBedGlow * (0.9 + 0.1 * f[2])),
+      flameL: [1, 1.2, 1.55].map((v) => v * 7.2 * fire * f[0]),
+      flameR: [1, 1.2, 1.55].map((v) => v * 7.2 * fire * f[1]),
+      flameC: [1, 1.2, 1.55].map((v) => v * 8.8 * fire * f[2] * height),
+      moonC: [1.5, 1.72, 2.05].map((v) => v * s.moonlight),
+      sky: [
+        sky * 0.62 + ar * glow,
+        sky * 0.86 + ag * glow,
+        sky * 1.42 + ab * glow,
+      ],
+      lamps: [1, 1.12, 1.35].map((v) => v * 4.2 * s.lampGlow),
+      embers: [1, 1, 1].map((v) => v * 0.36 * s.emberBedGlow * (0.88 + 0.12 * f[2]) * (1 + this.stokeBoost * 0.4)),
+    };
+  }
+
+  _auroraTint() {
+    const h = clamp(this.state.auroraHueShift, 0, 1);
+    return [mix(0.10, 0.30, h), mix(0.72, 0.62, h), mix(0.44, 0.66, h)];
+  }
+
+  _scaled(light, whites, names) {
+    const out = [];
+    names.forEach((n) => {
+      const c = n === 'moon' ? light.moonC : light[n];
+      out.push(c[0] * whites[n], c[1] * whites[n], c[2] * whites[n]);
+    });
+    return out;
   }
 
   render() {
-    const ctx = this.ctx;
-    ctx.fillStyle = '#050403';
-    ctx.fillRect(0, 0, this.vw, this.vh);
+    if (!this.assetsReady || !this.gl || this.gl.isContextLost()) return;
+    const gl = this.gl;
+    const { hdr, sky, curtains, bloom } = this.targets;
+    const s = this.state;
+    const man = this.man;
+    const light = this._lights();
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const px = cw / this.vw;
+    const canvas = [cw, ch];
+    const uView = [this.offsetX * px, this.offsetY * px, this.scale * px, ch];
+    const uCam = [this.cam.x, this.cam.z, man.camera.f, 1 / man.hearthDepth];
+    const uInset = man.inset;
+    const uTime = this.time % 3600;
+    const surge = this._surge || 0;
+    const tint = this._auroraTint().map((v) => v * s.auroraIntensity * (1 + surge) * 0.20);
+    const warm = [1, 0.5, 0.18].map((v) => v * 0.42 * light.fire * this.fireSim.energy);
+    // A storm swallows the light and most of the colour with it
+    const storm = clamp((s.frostIntensity - 0.2) * 2, 0, 1);
+    const night = (rgb, gain) => {
+      const c = rgb.map((v) => linear(v) * gain * (1 - storm * 0.45));
+      const grey = (c[0] + c[1] + c[2]) / 3;
+      return c.map((v) => mix(v, grey, storm * 0.35));
+    };
+    const skyTop = night(s.skyTop, 0.9);
+    const skyLow = night(s.skyBottom, 1.35);
+    gl.bindVertexArray(this.emptyVao);
+    gl.disable(gl.BLEND);
 
-    if (!this.assetsReady) return;
-
-    // Pass 1: Deep nocturnal Arctic mountain backdrop, misty horizon, stars & aurora curtains
-    this._renderExteriorScene(ctx);
-
-    // Pass 2: Depth-of-field snowfall, frost & warm interior glass reflection
-    this._renderSnowAndFrost(ctx);
-
-    // Pass 3 & 4: Soot-dark firebox, glowing coal bed, real-time fluid fire & charred crossed logs
-    this._renderFireboxAndLogs(ctx);
-
-    // Pass 5: Transparent cutout dark-lit chalet scene overlay (windows remain crystal-clear)
-    ctx.drawImage(
-      this.shaded.darkChalet || this.images.scene,
-      this.offsetX,
-      this.offsetY,
-      this.metrics.imageWidth * this.scale,
-      this.metrics.imageHeight * this.scale
-    );
-
-    // Pass 6: Grounded architectural cast shadows on floor & under furniture
-    this._renderDarkChaletLighting(ctx);
-
-    // Pass 7: Directionally shadowed floating book & chair, live flickering firelight bounce, embers & sparks
-    this._renderFloatingProps(ctx);
-    this._renderAtmosphereAndGlow(ctx);
-    this._renderRoomEmbers(ctx);
-    this._renderSparks(ctx);
-  }
-
-  _renderExteriorScene(ctx) {
-    const win = this.metrics.windows;
-    const tl = this.imageToCanvas(win.x - 0.02, win.y - 0.03);
-    const br = this.imageToCanvas(win.x + win.w + 0.02, win.y + win.h + 0.04);
-    const x = tl.x;
-    const y = tl.y;
-    const w = br.x - tl.x;
-    const h = br.y - tl.y;
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(x, y, w, h);
-    ctx.clip();
-
-    // Deep midnight winter sky base
-    ctx.fillStyle = '#050b18';
-    ctx.fillRect(x, y, w, h);
-
-    // Real 35mm mountain landscape positioned lower & wider for authentic A-frame window horizon alignment
-    if (this.images.alpineBackdrop) {
-      const bgW = this.metrics.imageWidth * this.scale * 1.05;
-      const bgH = this.metrics.imageHeight * this.scale * 1.05;
-      const bgX = this.offsetX - (bgW - this.metrics.imageWidth * this.scale) * 0.5;
-      const bgY = this.offsetY + this.metrics.imageHeight * this.scale * 0.038;
-      ctx.drawImage(this.images.alpineBackdrop, bgX, bgY, bgW, bgH);
-    }
-
-    // Balanced moonlit Arctic midnight grading: moody dark blue-silver ridges, never bright daytime white or crushed black
-    ctx.save();
-    ctx.globalCompositeOperation = 'multiply';
-    const nightGrade = ctx.createLinearGradient(0, y, 0, br.y);
-    nightGrade.addColorStop(0.0, 'rgba(92, 128, 178, 0.90)');
-    nightGrade.addColorStop(0.46, 'rgba(84, 118, 166, 0.92)');
-    nightGrade.addColorStop(0.76, 'rgba(64, 92, 134, 0.94)');
-    nightGrade.addColorStop(1.0, 'rgba(34, 52, 78, 0.96)');
-    ctx.fillStyle = nightGrade;
-    ctx.fillRect(x, y, w, h);
-    ctx.restore();
-
-    // Subtle cold alpine mist receding into valley depth + blizzard whiteout haze
-    const [r1, g1, b1] = this.state.skyTop.map(Math.round);
-    const [r2, g2, b2] = this.state.skyBottom.map(Math.round);
-    const mistGrad = ctx.createLinearGradient(0, y + h * 0.35, 0, br.y);
-    mistGrad.addColorStop(0, `rgba(${r1},${g1},${b1},0.16)`);
-    mistGrad.addColorStop(0.55, `rgba(${r2},${g2},${b2},${(0.18 + this.state.frostIntensity * 0.34).toFixed(3)})`);
-    mistGrad.addColorStop(1, `rgba(8, 15, 26, ${(0.34 + this.state.frostIntensity * 0.14).toFixed(3)})`);
-    ctx.fillStyle = mistGrad;
-    ctx.fillRect(x, y + h * 0.35, w, h * 0.65);
-
-    // Subtle twinkling pinpoint stars in the dark upper Arctic sky
-    const starVis = clamp(1.0 - this.state.frostIntensity * 0.9, 0.08, 0.9);
-    for (let i = 0; i < this.stars.length; i++) {
-      const st = this.stars[i];
-      const p = this.imageToCanvas(st.u, st.v);
-      const twinkle = 0.45 + 0.55 * Math.sin(this.time * st.speed + st.phase);
-      ctx.fillStyle = `rgba(225, 240, 255, ${(st.alpha * twinkle * starVis).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, st.r * this.scale * 0.72, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Animated volumetric Northern Lights curtains blooming across the dark upper sky
-    this._renderAurora(ctx, x, y, w, h * 0.85);
-
-    // Subtle emerald/teal aurora glow gently grazing the distant snowy ridges
-    if (this.state.auroraIntensity > 0.15) {
-      ctx.save();
-      ctx.globalCompositeOperation = 'screen';
-      const bounceGrad = ctx.createLinearGradient(0, y + h * 0.46, 0, br.y);
-      bounceGrad.addColorStop(0, 'rgba(34, 186, 152, 0)');
-      bounceGrad.addColorStop(0.45, `rgba(42, 206, 168, ${(this.state.auroraIntensity * 0.12).toFixed(3)})`);
-      bounceGrad.addColorStop(1, 'rgba(14, 72, 82, 0)');
-      ctx.fillStyle = bounceGrad;
-      ctx.fillRect(x, y + h * 0.46, w, h * 0.54);
-      ctx.restore();
-    }
-
-    ctx.restore();
-  }
-
-  _renderAurora(ctx, x, y, w, h) {
-    const intensity = this.state.auroraIntensity;
-    if (intensity <= 0.02) return;
-
-    const ac = this.auroraCanvas;
-    const actx = this.auroraCtx;
-    const aw = ac.width;
-    const ah = ac.height;
-    actx.clearRect(0, 0, aw, ah);
-    actx.globalCompositeOperation = 'lighter';
-
-    const speed = this.state.auroraSpeed;
-    const hueShift = this.state.auroraHueShift;
-    const ribbons = [
-      { baseV: 0.25, amp: 0.072, freq: 5.8, speedMul: 0.72, height: 0.36, phase: 0.4, colorTop: [72, 224, 178], colorBot: [22, 198, 140] },
-      { baseV: 0.35, amp: 0.058, freq: 4.5, speedMul: 0.56, height: 0.31, phase: 2.1, colorTop: [62, 168, 226], colorBot: [40, 212, 166] },
-      { baseV: 0.19, amp: 0.052, freq: 7.0, speedMul: 0.94, height: 0.25, phase: 4.3, colorTop: [142, 86, 204], colorBot: [48, 206, 180] },
-    ];
-
-    for (let r = 0; r < ribbons.length; r++) {
-      const rb = ribbons[r];
-      const ribbonAlpha = (r === 2 ? 0.20 * hueShift + 0.07 : 0.32) * intensity * this.state.auroraCurtains;
-      if (ribbonAlpha <= 0.008) continue;
-
-      const [br, bg, bb] = rb.colorBot;
-      const [tr, tg, tb] = rb.colorTop;
-
-      for (let ix = 0; ix < aw; ix += 2) {
-        const t = (ix + 1) / aw;
-        const wave =
-          Math.sin(t * rb.freq + this.time * 0.42 * speed * rb.speedMul + rb.phase) * rb.amp +
-          Math.sin(t * rb.freq * 1.85 - this.time * 0.28 * speed + rb.phase * 1.7) * (rb.amp * 0.32);
-
-        const shimmer = 0.52 + 0.48 * Math.sin(t * 11 + this.time * 0.92 * speed + rb.phase);
-        const edgeFade = Math.sin(t * Math.PI);
-        const alpha = ribbonAlpha * (0.45 + 0.55 * shimmer) * Math.pow(Math.max(0, edgeFade), 0.72);
-        if (alpha < 0.008) continue;
-
-        const botY = (rb.baseV + 0.21 + wave) * ah;
-        const curH = ah * rb.height * (0.80 + 0.38 * shimmer);
-        const topY = botY - curH;
-
-        const grad = actx.createLinearGradient(0, botY, 0, topY);
-        grad.addColorStop(0, `rgba(${br},${bg},${bb},0)`);
-        grad.addColorStop(0.22, `rgba(${br},${bg},${bb},${(alpha * 0.94).toFixed(4)})`);
-        grad.addColorStop(0.58, `rgba(${tr},${tg},${tb},${(alpha * 0.52).toFixed(4)})`);
-        grad.addColorStop(1, `rgba(${tr},${tg},${tb},0)`);
-
-        actx.fillStyle = grad;
-        actx.fillRect(ix, topY, 2, curH);
-      }
-    }
-
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(ac, x, y, w, h);
-    ctx.restore();
-  }
-
-  _renderSnowAndFrost(ctx) {
-    const win = this.metrics.windows;
-    const tl = this.imageToCanvas(win.x - 0.01, win.y - 0.01);
-    const br = this.imageToCanvas(win.x + win.w + 0.01, win.y + win.h + 0.01);
-    const w = br.x - tl.x;
-    const h = br.y - tl.y;
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(tl.x, tl.y, w, h);
-    ctx.clip();
-
-    const active = Math.round(this.state.snowCount);
-    const streak = this.state.snowStreak;
-    const dxNorm = Math.sin(this.state.windAngle);
-    const dyNorm = Math.cos(this.state.windAngle);
-
-    for (let i = 0; i < active && i < this.snowflakes.length; i++) {
-      const f = this.snowflakes[i];
-      const p = this.imageToCanvas(f.u, f.v);
-      const sz = f.size * this.scale;
-
-      if (streak > 0.25) {
-        const len = sz * (3.2 + streak * 6.0) * f.speedMul;
-        ctx.strokeStyle = `rgba(218, 232, 248, ${(f.alpha * (0.42 + streak * 0.42)).toFixed(3)})`;
-        ctx.lineWidth = Math.max(0.65, sz * 0.44);
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(p.x - dxNorm * len, p.y - dyNorm * len);
-        ctx.stroke();
-      } else if (f.depth > 0.72) {
-        const r = sz * 1.3;
-        const g = ctx.createRadialGradient(p.x, p.y, r * 0.12, p.x, p.y, r);
-        g.addColorStop(0, `rgba(230, 242, 255, ${(f.alpha * 0.68).toFixed(3)})`);
-        g.addColorStop(0.55, `rgba(205, 224, 248, ${(f.alpha * 0.25).toFixed(3)})`);
-        g.addColorStop(1, 'rgba(190, 215, 245, 0)');
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillStyle = `rgba(225, 238, 252, ${(f.alpha * 0.72).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, sz * 0.60, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Frost mist clinging near window perimeter during Blizzard Night
-    if (this.state.frostIntensity > 0.03) {
-      const fGrad = ctx.createRadialGradient(
-        tl.x + w * 0.5,
-        tl.y + h * 0.46,
-        Math.min(w, h) * 0.20,
-        tl.x + w * 0.5,
-        tl.y + h * 0.5,
-        Math.max(w, h) * 0.65
-      );
-      fGrad.addColorStop(0, 'rgba(195, 218, 242, 0)');
-      fGrad.addColorStop(1, `rgba(182, 210, 238, ${(this.state.frostIntensity * 0.34).toFixed(3)})`);
-      ctx.fillStyle = fGrad;
-      ctx.fillRect(tl.x, tl.y, w, h);
-    }
-
-    // Subtle window-frame edge shadow so exterior peaks sit convincingly recessed outside the glass
-    const winVig = ctx.createRadialGradient(
-      tl.x + w * 0.5,
-      tl.y + h * 0.46,
-      Math.min(w, h) * 0.30,
-      tl.x + w * 0.5,
-      tl.y + h * 0.50,
-      Math.max(w, h) * 0.68
-    );
-    winVig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    winVig.addColorStop(1, 'rgba(2, 5, 10, 0.44)');
-    ctx.fillStyle = winVig;
-    ctx.fillRect(tl.x, tl.y, w, h);
-
-    // Subtle warm firelight reflection caught on the cold night glass right above the Malm hearth
-    const fbCenter = this.imageToCanvas(this.metrics.firebox.cx, this.metrics.firebox.y - 0.08);
-    const fireBounce = clamp(this.fireSim.energy * this.state.hearthGlowIntensity, 0.3, 1.4);
-    const refl = ctx.createRadialGradient(
-      fbCenter.x,
-      fbCenter.y,
-      w * 0.02,
-      fbCenter.x,
-      fbCenter.y,
-      w * 0.34
-    );
-    refl.addColorStop(0, `rgba(255, 134, 48, ${(0.065 * fireBounce).toFixed(3)})`);
-    refl.addColorStop(0.55, `rgba(220, 88, 22, ${(0.024 * fireBounce).toFixed(3)})`);
-    refl.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = refl;
-    ctx.fillRect(tl.x, tl.y, w, h);
-
-    ctx.restore();
-  }
-
-  _traceFireboxArch(ctx, fb) {
-    const cx = fb.x + fb.w * 0.5;
-    const rx = fb.w * 0.525;
-    const topY = fb.y - fb.h * 0.02;
-    const midY = fb.y + fb.h * 0.72;
-    const botY = fb.y + fb.h * 1.03;
-    ctx.beginPath();
-    ctx.moveTo(cx - rx, midY);
-    ctx.bezierCurveTo(cx - rx * 0.88, topY + fb.h * 0.08, cx - rx * 0.42, topY, cx, topY);
-    ctx.bezierCurveTo(cx + rx * 0.42, topY, cx + rx * 0.88, topY + fb.h * 0.08, cx + rx, midY);
-    ctx.quadraticCurveTo(cx + rx * 0.96, botY, cx, botY);
-    ctx.quadraticCurveTo(cx - rx * 0.96, botY, cx - rx, midY);
-    ctx.closePath();
-  }
-
-  _drawLogSprite(ctx, img, fb, cxFrac, bottomFrac, widthFrac, angleDeg, glowFrac = 0.28) {
-    if (!img) return;
-    const w = fb.w * widthFrac;
-    const h = w * (img.height / img.width);
-    const x = fb.x + fb.w * cxFrac;
-    const y = fb.y + fb.h * bottomFrac;
-
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate((angleDeg * Math.PI) / 180);
-    ctx.drawImage(img, -w * 0.5, -h, w, h);
-
-    // Pulsing incandescent crimson-amber ember edge along the burning underside
-    ctx.globalCompositeOperation = 'lighter';
-    const glowPulse = (0.78 + 0.22 * Math.sin(this.time * 7.4 + cxFrac * 14)) * clamp(this.fireSim.energy, 0.5, 1.4);
-    const hotGrad = ctx.createRadialGradient(w * 0.02, -h * 0.28, w * 0.02, 0, -h * 0.28, w * 0.42);
-    hotGrad.addColorStop(0, `rgba(255, 146, 36, ${(glowFrac * glowPulse * this.state.emberBedGlow).toFixed(3)})`);
-    hotGrad.addColorStop(0.55, `rgba(210, 52, 6, ${(glowFrac * 0.58 * glowPulse * this.state.emberBedGlow).toFixed(3)})`);
-    hotGrad.addColorStop(1, 'rgba(130, 14, 0, 0)');
-    ctx.fillStyle = hotGrad;
-    ctx.fillRect(-w * 0.5, -h, w, h);
-    ctx.restore();
-  }
-
-  _renderFireboxAndLogs(ctx) {
-    const fb = this.getFireboxRect();
-    const cx = fb.x + fb.w * 0.5;
-    const energy = clamp(this.fireSim.energy, 0.45, 1.45);
-    const intensity = this.state.fireIntensity + this.stokeBoost * 0.45;
-    const bed = this.state.emberBedGlow * (0.86 + 0.14 * energy);
-
-    ctx.save();
-    this._traceFireboxArch(ctx, fb);
-    ctx.clip();
-
-    // Pitch-dark cast-iron interior with warm flickering red-orange bounce on the concave steel wall
-    const backGrad = ctx.createRadialGradient(
-      cx - fb.w * 0.02,
-      fb.y + fb.h * 0.66,
-      fb.w * 0.02,
-      cx,
-      fb.y + fb.h * 0.56,
-      fb.w * 0.64
-    );
-    backGrad.addColorStop(0, `rgba(148, 38, 6, ${clamp(0.58 * bed, 0.18, 0.80)})`);
-    backGrad.addColorStop(0.42, `rgba(52, 11, 2, ${clamp(0.58 * bed, 0.18, 0.78)})`);
-    backGrad.addColorStop(0.76, '#0a0402');
-    backGrad.addColorStop(1, '#040201');
-    ctx.fillStyle = backGrad;
-    ctx.fillRect(fb.x - fb.w * 0.1, fb.y - fb.h * 0.1, fb.w * 1.2, fb.h * 1.2);
-
-    // Intense incandescent ember bed glowing on the Malm hearth bowl floor
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    const poolGrad = ctx.createRadialGradient(
-      cx,
-      fb.y + fb.h * 0.93,
-      fb.w * 0.02,
-      cx,
-      fb.y + fb.h * 0.93,
-      fb.w * 0.38
-    );
-    poolGrad.addColorStop(0, `rgba(255, 186, 68, ${clamp(0.76 * bed, 0.25, 0.95)})`);
-    poolGrad.addColorStop(0.35, `rgba(232, 72, 10, ${clamp(0.54 * bed, 0.18, 0.80)})`);
-    poolGrad.addColorStop(0.74, `rgba(148, 22, 2, ${clamp(0.24 * bed, 0.08, 0.42)})`);
-    poolGrad.addColorStop(1, 'rgba(80, 8, 0, 0)');
-    ctx.fillStyle = poolGrad;
-    ctx.beginPath();
-    ctx.ellipse(cx, fb.y + fb.h * 0.93, fb.w * 0.42, fb.h * 0.14, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    // Pass A: Real-time advected fluid fire rising behind & through the logs
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.globalCompositeOperation = 'screen';
-    ctx.drawImage(
-      this.fireSim.backCanvas,
-      fb.x - fb.w * 0.04,
-      fb.y - fb.h * 0.08,
-      fb.w * 1.08,
-      fb.h * 1.10
-    );
-    ctx.restore();
-
-    // Recessed charred dark oak log
-    this._drawLogSprite(ctx, this.shaded.logBack || this.images.logBack, fb, 0.55, 0.92, 0.44, -8, 0.28);
-
-    // Sculptural open crossed charred birch & cedar logs seated above the glowing coal bed
-    this._drawLogSprite(ctx, this.shaded.logLeft || this.images.logLeft, fb, 0.44, 0.97, 0.46, -19, 0.34);
-    this._drawLogSprite(ctx, this.shaded.logRight || this.images.logRight, fb, 0.48, 0.80, 0.36, -30, 0.36);
-
-    // Pass B: Secondary fluid fire licking & curling cleanly IN FRONT of the crossed logs
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.globalCompositeOperation = 'screen';
-    ctx.globalAlpha = 0.95;
-    ctx.drawImage(
-      this.fireSim.frontCanvas,
-      fb.x - fb.w * 0.02,
-      fb.y - fb.h * 0.05,
-      fb.w * 1.04,
-      fb.h * 1.08
-    );
-    ctx.restore();
-
-    // Crisp suspended pinpoint sparks & embers swirling inside the dark firebox arch
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < this.fireboxMotes.length; i++) {
-      const m = this.fireboxMotes[i];
-      const mx = cx + m.rx * fb.w * 0.84;
-      const my = fb.y + m.ry * fb.h;
-      const twinkle = 0.40 + 0.60 * Math.sin(this.time * 7.2 + m.phase);
-      const edgeFade = Math.min(1, m.ry * 3.5) * Math.min(1, (1 - m.ry) * 4.5);
-      const alpha = twinkle * edgeFade * clamp(0.55 + intensity * 0.28, 0.28, 0.92);
-      if (alpha < 0.06) continue;
-
-      const r = m.size * this.scale * 0.72;
-      const g = ctx.createRadialGradient(mx, my, 0, mx, my, r * 1.8);
-      g.addColorStop(0, `hsla(${m.hue + 18}, 100%, 90%, ${alpha.toFixed(3)})`);
-      g.addColorStop(0.48, `hsla(${m.hue}, 100%, 58%, ${(alpha * 0.55).toFixed(3)})`);
-      g.addColorStop(1, `hsla(${m.hue - 10}, 95%, 40%, 0)`);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(mx, my, r * 1.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-
-    ctx.restore();
-  }
-
-  _renderDarkChaletLighting(ctx) {
-    // Grounded architectural cast shadows on floor & under furniture (never darkening transparent window glass)
-    ctx.save();
-    const drawShadowEllipse = (u, v, rxFrac, ryFrac, alpha) => {
-      const p = this.imageToCanvas(u, v);
-      const rx = this.metrics.imageWidth * rxFrac * this.scale;
-      const ry = this.metrics.imageHeight * ryFrac * this.scale;
-      const g = ctx.createRadialGradient(p.x, p.y, rx * 0.08, p.x, p.y, rx);
-      g.addColorStop(0, `rgba(3, 2, 1, ${alpha})`);
-      g.addColorStop(0.65, `rgba(5, 2, 1, ${(alpha * 0.48).toFixed(3)})`);
-      g.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.ellipse(p.x, p.y, rx, ry, 0, 0, Math.PI * 2);
-      ctx.fill();
+    const quad = (program, target, uniforms) => {
+      bindTarget(gl, target, this.canvas);
+      program.use(uniforms);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
 
-    // Grounded contact shadows under hearth slate, sheepskin chair, log basket, and side credenzas
-    drawShadowEllipse(0.50, 0.945, 0.155, 0.045, 0.62);
-    drawShadowEllipse(0.20, 0.910, 0.120, 0.048, 0.58);
-    drawShadowEllipse(0.795, 0.878, 0.072, 0.035, 0.62);
-    drawShadowEllipse(0.06, 0.900, 0.115, 0.068, 0.66);
-    drawShadowEllipse(0.94, 0.900, 0.115, 0.068, 0.66);
-    ctx.restore();
-  }
+    // 1. Night outside, a little under full resolution
+    const viewFor = (t) => [uView[0], uView[1], uView[2]].map((v) => (v * t.w) / cw).concat(t.h);
+    const uAurora = [s.auroraIntensity * (0.42 + 0.2 * s.auroraCurtains) * (1 + surge * 0.9), this.auroraPhase, clamp(s.auroraHueShift, 0, 1), surge];
+    quad(this.p.aurora, curtains, { uView: viewFor(curtains), uCam, uAurora });
+    quad(this.p.exterior, sky, {
+      uView: viewFor(sky),
+      uCam,
+      uCurtains: curtains,
+      uTexel: [1 / curtains.w, 1 / curtains.h],
+      uMask: this.tex.roomMask,
+      uBackdrop: this.tex.backdrop,
+      uSkyTop: skyTop,
+      uSkyLow: skyLow,
+      uAuroraTint: tint,
+      uWarm: warm,
+      uAurora,
+      uMeteor: [this.meteor.x, this.meteor.y, this.meteor.life, this.meteor.angle],
+      uTime,
+      uMoon: s.moonlight * 0.75 + 0.12,
+      uFrost: clamp((s.frostIntensity - 0.1) * 1.35, 0, 1),
+      uWind: Math.min(1, Math.sin(s.windAngle) * s.snowSpeed * 0.5),
+    });
+    quad(this.p.copy, hdr, { uTex: sky, uGain: 1 });
 
-  _renderFloatingProps(ctx) {
-    const energy = clamp(this.fireSim.energy, 0.55, 1.45);
-    const flicker = (0.86 + 0.14 * energy) + this.stokeBoost * 0.22;
+    // 2. Falling snow, warmed where it passes our windows
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const slope = Math.tan(clamp(s.windAngle, -1.1, 1.1)) * 1.4;
+    this.p.snow.use({
+      uView,
+      uCam,
+      uCanvas: canvas,
+      uSnow: [this.snowFall, this.snowDrift, slope, s.snowStreak],
+      uAmbient: [0.16 + tint[0], 0.2 + tint[1], 0.29 + tint[2]].map((v) => v * (0.7 + s.moonlight * 0.9 + s.frostIntensity * 0.4)),
+      uWarm: warm.map((v) => v * 1.5),
+      uTime,
+    });
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, Math.round(s.snowCount * 7));
 
-    // 1. Dark-graded floating wool plaid armchair on the right with rich 2-layer floor shadow
-    const chair = this._getFloatingPropBox('chair');
-    if (chair) {
-      const floatHeight = clamp((0.011 - chair.bobV) / 0.030, 0, 1);
-      const shadowPos = this.imageToCanvas(chair.prop.u + 0.014, 0.872);
-      const shadowRx = chair.w * (0.48 - floatHeight * 0.06);
-      const shadowRy = chair.w * (0.088 - floatHeight * 0.012);
-      const shadowAlpha = 0.76 - floatHeight * 0.14;
+    // 3. The cabin, lit
+    const lift = (key) => {
+      const { bob } = this._propPose(key);
+      const [lo, hi] = man.shadeLift;
+      return clamp((-bob * 900 - lo) / (hi - lo), 0, 1);
+    };
+    const white = man.white;
+    const roomNames = LAYERS.slice(0, 7);
+    this.p.room.use({ uView, uCam, uInset, uTime });
+    gl.uniform3fv(this.p.room.loc('uRoomLight'), this._scaled(light, white.room, roomNames));
+    gl.uniform3fv(this.p.room.loc('uHearthLight'), this._scaled(light, white.hearth, LAYERS));
+    this.p.room.set({
+      uRoom: this.tex.room,
+      uHearth: this.tex.hearth,
+      uMask: this.tex.roomMask,
+      uFrostMap: this.tex.frost,
+      uHearthMask: this.tex.hearthMask,
+      uShade0F: this.tex.shade0F,
+      uShade0N: this.tex.shade0N,
+      uShade1F: this.tex.shade1F,
+      uShade1N: this.tex.shade1N,
+      uInv: [man.invDepth[0], man.invDepth[1]],
+      uLift: [lift('book'), lift('chair')],
+      uFrost: s.frostIntensity,
+      uFrostLight: [0.05 + tint[0] * 0.5 + warm[0] * 0.09, 0.075 + tint[1] * 0.5 + warm[1] * 0.10, 0.12 + tint[2] * 0.5 + warm[2] * 0.12],
+    });
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      ctx.save();
-      const sGrad = ctx.createRadialGradient(shadowPos.x, shadowPos.y, shadowRx * 0.08, shadowPos.x, shadowPos.y, shadowRx);
-      sGrad.addColorStop(0, `rgba(2, 1, 1, ${shadowAlpha.toFixed(3)})`);
-      sGrad.addColorStop(0.55, `rgba(5, 2, 1, ${(shadowAlpha * 0.54).toFixed(3)})`);
-      sGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = sGrad;
-      ctx.beginPath();
-      ctx.ellipse(shadowPos.x, shadowPos.y, shadowRx, shadowRy, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+    // 4. Flames, only where the hood's mouth is open
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.enable(gl.SCISSOR_TEST);
+    const x0 = uView[0] + (uInset[0] - 4) * uView[2];
+    const y1 = uView[1] + (uInset[3] + 4) * uView[2];
+    gl.scissor(Math.floor(x0), Math.floor(ch - y1), Math.ceil((uInset[2] - uInset[0] + 8) * uView[2]), Math.ceil((uInset[3] - uInset[1] + 8) * uView[2]));
+    this.p.flame.use({
+      uView,
+      uCam,
+      uInset,
+      uDye: this.fireSim.texture,
+      uHearthMask: this.tex.hearthMask,
+      uDomain: [FIRE_DOMAIN.x0, FIRE_DOMAIN.z0, FIRE_DOMAIN.w, FIRE_DOMAIN.h],
+      uDepth: FIRE_DOMAIN.depth,
+      uDyeRes: this.fireSim.dyeRes,
+      uGain: 1.5,
+      uTime,
+    });
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
 
-      const chairSprite = this.shaded.floatingChair || chair.img;
-      ctx.save();
-      ctx.translate(chair.x, chair.y);
-      ctx.rotate(chair.angle);
-      ctx.drawImage(chairSprite, -chair.w * 0.5, -chair.h * 0.5, chair.w, chair.h);
-      ctx.restore();
+    // 5. The balloon, the armchair and the book
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.p.prop.use({ uView, uCam, uCanvas: canvas, uProps: this.tex.props, uPropMask: this.tex.propMask });
+    const propLight = this._scaled(light, white.props, roomNames);
+    for (const [key, depth, gain] of [['balloon', 4.4, 0.52], ['chair', 4.3, 1], ['book', 4.25, 1]]) {
+      // gain: the glossy print sits closer to its key light than the upholstery, so it gets less of the fire
+      gl.uniform3fv(this.p.prop.loc('uPropLight'), propLight.map((v, i) => (i < 12 ? v * gain : v)));
+      const { box, rect, hit } = man.props[key];
+      const { bob, angle, sway, scale } = this._propPose(key);
+      const [sw, sh] = man.propSheet;
+      this.p.prop.set({
+        uBox: [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2, box[2] - box[0], box[3] - box[1]],
+        uPose: [sway * 1600, bob * 900, angle, scale],
+        uRect: [rect[0] / sw, rect[1] / sh, rect[2] / sw, rect[3] / sh],
+        uDepthInv: 1 / depth,
+        // The balloon's ribbon trails behind its drift, more so toward the loose end
+        uRibbon: key === 'balloon' ? [(hit[3] - box[1]) / (box[3] - box[1]), (4.5 + this.floatingProps[key].impulse * 5) / (box[2] - box[0]), this.time * 1.15] : [1, 0, 0],
+      });
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
-    // 2. Dark-graded floating antique open book on the left with ambient shadow & subtle dust motes
-    const book = this._getFloatingPropBox('book');
-    if (book) {
-      ctx.save();
-      const bShad = ctx.createRadialGradient(book.x - book.w * 0.14, book.y + book.h * 0.48, book.w * 0.05, book.x - book.w * 0.14, book.y + book.h * 0.48, book.w * 0.52);
-      bShad.addColorStop(0, 'rgba(2, 1, 1, 0.48)');
-      bShad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = bShad;
-      ctx.beginPath();
-      ctx.ellipse(book.x - book.w * 0.14, book.y + book.h * 0.48, book.w * 0.52, book.h * 0.22, -0.15, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      const bookSprite = this.shaded.floatingBook || book.img;
-      ctx.save();
-      ctx.translate(book.x, book.y);
-      ctx.rotate(book.angle);
-      ctx.drawImage(bookSprite, -book.w * 0.5, -book.h * 0.5, book.w, book.h);
-      ctx.restore();
-
-      // Ultra-subtle firelit dust motes drifting softly off the open pages
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      for (let i = 0; i < 4; i++) {
-        const cycle = (this.time * 0.24 + i * 0.27) % 1;
-        const mx = book.x + Math.sin(this.time * 1.2 + i * 2.3) * book.w * 0.28;
-        const my = book.y + book.h * 0.10 - cycle * book.h * 0.95;
-        const alpha = Math.sin(cycle * Math.PI) * 0.34 * flicker;
-        const r = (0.85 + (i % 2) * 0.45) * this.scale;
-        ctx.fillStyle = `rgba(255, 210, 132, ${alpha.toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
+    // 6. Sparks, embers, dust
+    this._gatherParticles(light);
+    if (this.particleCount) {
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.bindVertexArray(this.particleVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.particleVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particleData, 0, this.particleCount * 11);
+      this.p.particle.use({ uView, uCam, uCanvas: canvas, uInset, uHearthMask: this.tex.hearthMask });
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particleCount);
+      gl.bindVertexArray(this.emptyVao);
     }
-  }
+    gl.disable(gl.BLEND);
 
-  _renderAtmosphereAndGlow(ctx) {
-    const fb = this.getFireboxRect();
-    const cx = fb.x + fb.w * 0.5;
-    const cy = fb.y + fb.h * 0.62;
-    const energy = clamp(this.fireSim.energy, 0.55, 1.42);
-    const glowStrength = this.state.hearthGlowIntensity * (0.82 + 0.18 * energy + this.stokeBoost * 0.24);
-
-    // Real-time fire-synced warm amber firelight radiating onto the burnt-orange Malm hood, slate & rug
-    ctx.save();
-    ctx.globalCompositeOperation = 'screen';
-    const bigRadius = Math.max(this.vw, this.vh) * 0.42;
-    const hearthGrad = ctx.createRadialGradient(cx, cy, fb.w * 0.06, cx, cy, bigRadius);
-    hearthGrad.addColorStop(0, `rgba(255, 140, 44, ${(0.34 * glowStrength).toFixed(3)})`);
-    hearthGrad.addColorStop(0.28, `rgba(222, 82, 18, ${(0.17 * glowStrength).toFixed(3)})`);
-    hearthGrad.addColorStop(0.60, `rgba(148, 40, 8, ${(0.055 * glowStrength).toFixed(3)})`);
-    hearthGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = hearthGrad;
-    ctx.fillRect(0, 0, this.vw, this.vh);
-
-    // Subtle cool northern-lights / blizzard ambient rim washing over the upper cabin
-    const win = this.metrics.windows;
-    const winTop = this.imageToCanvas(win.cx, win.y + 0.24);
-    const [tr, tg, tb] = this.state.windowTintColor.map(Math.round);
-    const winAlpha = this.state.windowTintAlpha * 0.72 * (0.85 + 0.15 * Math.sin(this.time * 0.9));
-    if (winAlpha > 0.01) {
-      const winGrad = ctx.createRadialGradient(
-        winTop.x,
-        winTop.y,
-        this.vw * 0.05,
-        winTop.x,
-        winTop.y,
-        Math.max(this.vw, this.vh) * 0.48
-      );
-      winGrad.addColorStop(0, `rgba(${tr},${tg},${tb},${winAlpha.toFixed(3)})`);
-      winGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = winGrad;
-      ctx.fillRect(0, 0, this.vw, this.vh);
+    // 7. Lens glow
+    let src = hdr;
+    bloom.forEach((t, i) => {
+      quad(this.p.down, t, { uTex: src, uTexel: [1 / src.w, 1 / src.h], uFirst: i === 0 ? 0.12 : 0 });
+      src = t;
+    });
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    for (let i = bloom.length - 1; i > 0; i--) {
+      quad(this.p.up, bloom[i - 1], { uTex: bloom[i], uTexel: [1 / bloom[i].w, 1 / bloom[i].h], uGain: 0.82 });
     }
-    ctx.restore();
+    gl.disable(gl.BLEND);
 
-    // Deep dramatic cinema vignette wrapping the dark chalet edges
-    const vig = ctx.createRadialGradient(
-      this.vw * 0.5,
-      this.vh * 0.58,
-      Math.min(this.vw, this.vh) * 0.28,
-      this.vw * 0.5,
-      this.vh * 0.52,
-      Math.max(this.vw, this.vh) * 0.76
-    );
-    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vig.addColorStop(0.65, 'rgba(4, 2, 1, 0.24)');
-    vig.addColorStop(1, 'rgba(2, 1, 1, 0.68)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, this.vw, this.vh);
-  }
-
-  _renderRoomEmbers(ctx) {
-    const density = this.state.roomEmberDensity;
-    const activeCount = Math.min(this.roomEmbers.length, Math.round(this.roomEmbers.length * (density / 1.35)));
-    if (activeCount <= 0) return;
-
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-
-    for (let i = 0; i < activeCount; i++) {
-      const e = this.roomEmbers[i];
-      const p = this.imageToCanvas(e.u, e.v);
-      const fadeIn = Math.min(1, e.life * 6);
-      const fadeOut = Math.min(1, (1 - e.life) * 2.5);
-      const twinkle = 0.6 + 0.4 * Math.sin(this.time * 5.2 + e.phase);
-      const alpha = fadeIn * fadeOut * twinkle * clamp(0.45 + density * 0.35, 0, 0.92);
-      if (alpha < 0.02) continue;
-
-      const r = e.size * this.scale * 1.45;
-      const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 2.8);
-      grad.addColorStop(0, `hsla(${e.hue + 14}, 100%, 86%, ${alpha.toFixed(3)})`);
-      grad.addColorStop(0.35, `hsla(${e.hue}, 96%, 58%, ${(alpha * 0.65).toFixed(3)})`);
-      grad.addColorStop(1, `hsla(${e.hue - 10}, 90%, 40%, 0)`);
-
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, r * 2.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.restore();
-  }
-
-  _renderSparks(ctx) {
-    if (this.sparks.length === 0) return;
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.lineCap = 'round';
-
-    for (let i = 0; i < this.sparks.length; i++) {
-      const sp = this.sparks[i];
-      const p = this.imageToCanvas(sp.u, sp.v);
-      const prev = this.imageToCanvas(sp.prevU, sp.prevV);
-      const alpha = Math.pow(1 - sp.life, 1.35);
-      const sz = sp.size * this.scale * (0.65 + (1 - sp.life) * 0.5);
-
-      // Glowing streak tail
-      ctx.strokeStyle = `hsla(${sp.hue}, 100%, 66%, ${(alpha * 0.78).toFixed(3)})`;
-      ctx.lineWidth = Math.max(0.8, sz * 0.85);
-      ctx.beginPath();
-      ctx.moveTo(prev.x, prev.y);
-      ctx.lineTo(p.x, p.y);
-      ctx.stroke();
-
-      // White-hot head spark
-      ctx.fillStyle = `hsla(${sp.hue + 18}, 100%, 88%, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, Math.max(0.9, sz * 0.72), 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.restore();
+    // 8. Film
+    const focus = this.imageToCanvas(0.5, 0.62);
+    quad(this.p.final, null, {
+      uHdr: hdr,
+      uBloom: bloom[0],
+      uCanvas: canvas,
+      uFocus: [focus.x / this.vw, 1 - focus.y / this.vh],
+      // Eyes adjust: a roaring fire stops the lens down, embers open it up
+      uExposure: 1.12 * Math.pow(Math.max(0.3, light.fire), -0.32),
+      uBloomGain: 0.05,
+      uTime,
+    });
   }
 }

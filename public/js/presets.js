@@ -28,6 +28,10 @@ export const PRESETS = {
     frostIntensity: 0.12,
     windowTintColor: [84, 178, 168],
     windowTintAlpha: 0.06,
+    // Path-traced light layers
+    moonlight: 0.85,
+    skyFill: 0.55,
+    lampGlow: 0.85,
     // Procedural audio mix
     audio: {
       rumbleGain: 0.34,
@@ -65,6 +69,10 @@ export const PRESETS = {
     frostIntensity: 0.68,
     windowTintColor: [160, 196, 224],
     windowTintAlpha: 0.15,
+    // Path-traced light layers
+    moonlight: 0.05,
+    skyFill: 0.8,
+    lampGlow: 1.0,
     audio: {
       rumbleGain: 0.46,
       whooshGain: 0.36,
@@ -101,6 +109,10 @@ export const PRESETS = {
     frostIntensity: 0.08,
     windowTintColor: [72, 228, 178],
     windowTintAlpha: 0.16,
+    // Path-traced light layers
+    moonlight: 0.3,
+    skyFill: 1.0,
+    lampGlow: 0.55,
     audio: {
       rumbleGain: 0.26,
       whooshGain: 0.16,
@@ -137,6 +149,10 @@ export const PRESETS = {
     frostIntensity: 0.16,
     windowTintColor: [110, 146, 178],
     windowTintAlpha: 0.07,
+    // Path-traced light layers
+    moonlight: 0.7,
+    skyFill: 0.45,
+    lampGlow: 0.7,
     audio: {
       rumbleGain: 0.28,
       whooshGain: 0.14,
@@ -172,6 +188,9 @@ export function clonePresetState(preset) {
     frostIntensity: preset.frostIntensity,
     windowTintColor: [...preset.windowTintColor],
     windowTintAlpha: preset.windowTintAlpha,
+    moonlight: preset.moonlight,
+    skyFill: preset.skyFill,
+    lampGlow: preset.lampGlow,
     audio: { ...preset.audio },
   };
 }
@@ -204,6 +223,9 @@ export function lerpPresetState(current, target, t) {
   current.snowStreak = lerp(current.snowStreak, target.snowStreak, t);
   current.frostIntensity = lerp(current.frostIntensity, target.frostIntensity, t);
   current.windowTintAlpha = lerp(current.windowTintAlpha, target.windowTintAlpha, t);
+  current.moonlight = lerp(current.moonlight, target.moonlight, t);
+  current.skyFill = lerp(current.skyFill, target.skyFill, t);
+  current.lampGlow = lerp(current.lampGlow, target.lampGlow, t);
 
   current.audio.rumbleGain = lerp(current.audio.rumbleGain, target.audio.rumbleGain, t);
   current.audio.whooshGain = lerp(current.audio.whooshGain, target.audio.whooshGain, t);
