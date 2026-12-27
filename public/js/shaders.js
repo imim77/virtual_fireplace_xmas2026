@@ -403,7 +403,7 @@ void main() {
   c *= uExposure;
   c *= 1.0 + 1.1 / (1.0 + dot(c, vec3(0.3, 0.6, 0.1)) * 22.0);   // open the shadows the way film does
   c = aces(c);
-  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, 1.05);
+  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, 0.94);
   c = mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
   float l = dot(c, vec3(0.3, 0.6, 0.1));
   float g = hash12(gl_FragCoord.xy + fract(uTime * 7.13) * 511.0) + hash12(gl_FragCoord.yx + fract(uTime * 3.77) * 293.0) - 1.0;
