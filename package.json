@@ -1,0 +1,13 @@
+{
+  "name": "malm-aurora-fireplace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cozy mid-century Malm cone fireplace in a wooden A-frame ski chalet with northern lights and synthesized hearth audio.",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {}
+}
