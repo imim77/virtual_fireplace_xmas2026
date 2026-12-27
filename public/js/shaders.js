@@ -45,13 +45,9 @@ const PHOTO_PX = `
 vec2 photoPx() { return vec2(gl_FragCoord.x - uView.x, uView.w - gl_FragCoord.y - uView.y) / uView.z; }
 `;
 
-export const EXTERIOR_FS = `${FRAG}${NOISE}
-uniform vec4 uView, uCam;
-uniform sampler2D uBackdrop;
-uniform vec3 uSkyTop, uSkyLow, uAuroraTint, uWarm;
-uniform vec4 uAurora;    // intensity, speed-integrated phase, hue shift, surge
-uniform vec4 uMeteor;    // photo px position, age 0..1, angle
-uniform float uTime, uMoon, uFrost, uWind;
+// The aurora is all soft light, so it is marched on a small canvas and enlarged
+export const AURORA_FS = `${FRAG}${NOISE}
+uniform vec4 uView, uCam, uAurora;    // see EXTERIOR_FS
 const vec2 VP = vec2(801.0, 487.0);
 
 // A curtain hangs along a wandering line on the ground plan; the eye looks up through it
@@ -66,8 +62,8 @@ float ribbon(vec2 p, float t) {
 vec3 aurora(vec3 d, vec2 frag) {
   if (d.z < 0.012) return vec3(0.0);
   vec3 sum = vec3(0.0);
-  float t = uAurora.y, jit = hash12(frag + fract(uTime) * 61.0), keep = 0.0;
-  const float N = 28.0;
+  float t = uAurora.y, jit = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715)))), keep = 0.0;
+  const float N = 36.0;
   vec3 low = mix(vec3(0.07, 1.0, 0.40), vec3(0.10, 0.95, 0.62), uAurora.z);
   vec3 high = mix(vec3(0.06, 0.42, 0.62), vec3(0.62, 0.14, 0.80), clamp(uAurora.z * 1.25, 0.0, 1.0));
   for (float i = 0.0; i < N; i++) {
@@ -86,6 +82,23 @@ vec3 aurora(vec3 d, vec2 frag) {
 
 void main() {
   vec2 px = (vec2(gl_FragCoord.x, uView.w - gl_FragCoord.y) - uView.xy) / uView.z;
+  px += vec2(-uCam.x, uCam.y) * uCam.z * uCam.w;
+  o = vec4(aurora(normalize(vec3((px.x - VP.x) / uCam.z, 1.0, -(px.y - VP.y) / uCam.z)), gl_FragCoord.xy), 1.0);
+}`;
+
+export const EXTERIOR_FS = `${FRAG}${NOISE}
+uniform vec4 uView, uCam;
+uniform sampler2D uBackdrop, uCurtains, uMask;
+uniform vec2 uTexel;
+uniform vec3 uSkyTop, uSkyLow, uAuroraTint, uWarm;
+uniform vec4 uAurora;    // intensity, speed-integrated phase, hue shift, surge
+uniform vec4 uMeteor;    // photo px position, age 0..1, angle
+uniform float uTime, uMoon, uFrost, uWind;
+const vec2 VP = vec2(801.0, 487.0);
+
+void main() {
+  vec2 px = (vec2(gl_FragCoord.x, uView.w - gl_FragCoord.y) - uView.xy) / uView.z;
+  if (textureLod(uMask, px / vec2(1600.0, 900.0), 2.0).r > 0.995) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }   // behind a wall
   px += vec2(-uCam.x, uCam.y) * uCam.z * uCam.w;               // infinitely far: moves with the viewer
   vec3 d = normalize(vec3((px.x - VP.x) / uCam.z, 1.0, -(px.y - VP.y) / uCam.z));
 
@@ -103,8 +116,9 @@ void main() {
   float band = fbm(vec2(px.x * 0.004 + px.y * 0.006, px.y * 0.004 - px.x * 0.003) * 2.0);
   sky += (star + vec3(0.006, 0.008, 0.013) * smoothstep(0.42, 0.8, band)) * clear * clear * smoothstep(0.0, 0.10, d.z);
 
-  vec3 au = aurora(d, gl_FragCoord.xy) * uAurora.x;
-  sky += au;
+  vec3 au = texture(uCurtains, vUv).rgb * 0.36;
+  for (int i = 0; i < 4; i++) au += texture(uCurtains, vUv + (vec2(i & 1, i >> 1) * 2.0 - 1.0) * uTexel).rgb * 0.16;
+  sky += au * uAurora.x;
 
   if (uMeteor.z > 0.0) {
     vec2 dir = vec2(cos(uMeteor.w), sin(uMeteor.w)), r = px - (uMeteor.xy + dir * uMeteor.z * 230.0);
@@ -177,7 +191,7 @@ void main() { float d = dot(vP, vP); if (d > 1.0) discard; float a = (1.0 - d); 
 // ---------------------------------------------------------------- the cabin
 export const ROOM_FS = `${FRAG}${NOISE}${VIEW}${PHOTO_PX}
 uniform sampler2DArray uRoom, uHearth;
-uniform sampler2D uMask, uHearthMask, uShade0F, uShade0N, uShade1F, uShade1N;
+uniform sampler2D uMask, uFrostMap, uHearthMask, uShade0F, uShade0N, uShade1F, uShade1N;
 uniform vec3 uRoomLight[7];      // coals, left, right, centre, moon, sky, lamps - already times white level
 uniform vec3 uHearthLight[8];    // the same, then embers
 uniform vec4 uInset;             // photo px rect of the close-up
@@ -207,7 +221,9 @@ void main() {
   float k = mix(uLift.x, uLift.y, smoothstep(0.46, 0.54, uv.x));
   vec3 sf = mix(texture(uShade0F, uv).rgb, texture(uShade1F, uv).rgb, k);
   vec3 sn = mix(texture(uShade0N, uv).rgb, texture(uShade1N, uv).rgb, k);
-  float sh[7] = float[7](sn.z, sf.x, sf.y, sf.z, sn.x, sn.y, 1.0);
+  float under = mix(1.0, sn.z, 0.62);      // light bouncing down off the ceiling cannot reach beneath them
+  sf *= under;
+  float sh[7] = float[7](0.5 * (sf.x + sf.y), sf.x, sf.y, sf.z, sn.x * under, sn.y * under, sn.z);
 
   vec3 c = vec3(0.0);
   for (int i = 0; i < 7; i++) c += lit(uRoom, uv, vec2(1600.0, 900.0), i) * uRoomLight[i] * sh[i];
@@ -228,23 +244,16 @@ void main() {
     c = mix(c, h, inside);
   }
 
-  // Frost feathers in from the edges of each pane
+  // Ice ferns creep in from the edges of each pane as it gets colder
   float a = m.r;
   float glass = 1.0 - a;
   if (glass > 0.01) {
-    vec2 q = s * 0.045;
-    float n = fbm(q + 5.0);
-    // Ferns: ridged noise pulled along a wandering grain
-    float g = fbm(q * 0.6 + 21.0) * 9.0;
-    vec2 dir = vec2(cos(g), sin(g));
-    vec2 r = vec2(dot(s, dir) * 0.05, dot(s, vec2(-dir.y, dir.x)) * 0.21);
-    float fern = 1.0 - abs(vnoise(r + n * 2.0) * 2.0 - 1.0);
-    fern = fern * fern * (0.55 + 0.45 * vnoise(r * 2.7));
-    float reach = uFrost * 1.25 + 0.10;
-    float f = smoothstep(reach, 0.0, m.b + (n - 0.42) * 0.45);
-    f *= mix(0.22 + 0.78 * fern, 0.75, f * f * 0.7);
-    f = clamp(f * (0.30 + uFrost * 1.1), 0.0, 0.85) * glass;
-    c += f * uFrostLight;
+    float ice = textureGrad(uFrostMap, uv, gx / vec2(1600.0, 900.0), gy / vec2(1600.0, 900.0)).r;
+    float reach = (0.10 + uFrost * 1.25) * (0.60 + 0.80 * vnoise(s * 0.031));
+    float body = smoothstep(reach, reach * 0.30, m.b);
+    float f = body * (ice * 0.92 + 0.10 + 0.16 * uFrost) * (0.40 + uFrost * 0.85);
+    f = clamp(f, 0.0, 0.85) * glass;
+    c += f * uFrostLight * (0.62 + 0.75 * ice);
     a = min(1.0, a + f * 0.75);
   }
   o = vec4(c, a);

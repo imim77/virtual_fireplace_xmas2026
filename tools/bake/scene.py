@@ -853,6 +853,10 @@ def build_lights(bulb_px, chand):
         o.visible_camera = False
         pl.append(o)
     LIGHTS['lamps'] = pl
+    # Not a visible layer: light bouncing down off the ceiling, traced only to find what the props shade
+    b = area('bounce', (0, 4.35, 3.0), (3.4, 3.0), (0, 4.35, 0), 300, (1.0, 1.0, 1.0))
+    b.visible_camera = False
+    LIGHTS['bounce'] = [b]
     return pl
 
 

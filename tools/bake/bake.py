@@ -218,10 +218,8 @@ if __name__ == '__main__':
                 cycles(sc, a.spp)
                 region(sc, PR_BOX(part), a.prop_scale)
             else:       # shade0 / shade1: room under the props' shadows, resting low and lifted high
-                if layer == 'lamps':
-                    continue
-                stage(solids=True)
-                lift = SHADE_LIFT[int(part[-1])]
+                stage(solids=part != 'shade_none')
+                lift = SHADE_LIFT[0 if part == 'shade_none' else int(part[-1])]
                 for k, (_, ctl, _s) in props.items():
                     base = PR.place(k)
                     ctl.location = ctl.location + type(ctl.location)(PR.place(k, lift) - base) - type(ctl.location)(ctl.get('moved', (0, 0, 0)))

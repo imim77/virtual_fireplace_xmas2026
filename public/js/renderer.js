@@ -27,7 +27,7 @@ const BLOOM_LEVELS = 6;
 const MAX_PIXELS = 2560 * 1440;
 
 // Firebox mouth as fractions of the 1600x900 plate (hit-testing and spark spawning)
-const FIREBOX = { x: 0.4125, y: 0.584, w: 0.176, h: 0.232, cx: 0.5006, topY: 0.584, bottomY: 0.816 };
+const FIREBOX = { x: 0.415, y: 0.668, w: 0.172, h: 0.158, cx: 0.5006, topY: 0.668, bottomY: 0.826 };
 
 const clamp = (v, min, max) => (v < min ? min : v > max ? max : v);
 const linear = (c) => Math.pow(c / 255, 2.2);
@@ -96,6 +96,7 @@ export class FireplaceRenderer {
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       this.assetsReady = false;
+      this.canvas.classList.remove('is-live');
     });
     canvas.addEventListener('webglcontextrestored', () => {
       this._initGL();
@@ -126,6 +127,7 @@ export class FireplaceRenderer {
     try {
       const P = (vs, fs, n) => new Program(gl, vs, fs, n);
       this.p = {
+        aurora: P(FULLSCREEN_VS, S.AURORA_FS, 'aurora'),
         exterior: P(FULLSCREEN_VS, S.EXTERIOR_FS, 'exterior'),
         copy: P(FULLSCREEN_VS, S.COPY_FS, 'copy'),
         snow: P(S.SNOW_VS, S.SNOW_FS, 'snow'),
@@ -176,7 +178,7 @@ export class FireplaceRenderer {
     const room = LAYERS.slice(0, 7);
     const image = (n) => loadBitmap(`${ASSETS}${n}.webp`);
     const all = (prefix, names) => Promise.all(names.map((n) => image(prefix + n)));
-    const [man, roomImg, hearthImg, propImg, backdrop, roomMask, hearthMask, propMask, s0f, s0n, s1f, s1n] =
+    const [man, roomImg, hearthImg, propImg, backdrop, roomMask, frost, hearthMask, propMask, s0f, s0n, s1f, s1n] =
       await Promise.all([
         fetch(`${ASSETS}manifest.json`).then((r) => r.json()),
         all('room_', room),
@@ -184,6 +186,7 @@ export class FireplaceRenderer {
         all('props_', room),
         image('backdrop'),
         image('room_mask'),
+        image('frost'),
         image('hearth_mask'),
         image('props_mask'),
         image('shade0_fire'),
@@ -199,6 +202,7 @@ export class FireplaceRenderer {
       props: textureArray(gl, propImg),
       backdrop: texture2D(gl, backdrop),
       roomMask: texture2D(gl, roomMask),
+      frost: texture2D(gl, frost),
       hearthMask: texture2D(gl, hearthMask),
       propMask: texture2D(gl, propMask),
       shade0F: texture2D(gl, s0f),
@@ -206,7 +210,7 @@ export class FireplaceRenderer {
       shade1F: texture2D(gl, s1f),
       shade1N: texture2D(gl, s1n),
     };
-    [...roomImg, ...hearthImg, ...propImg, backdrop, roomMask, hearthMask, propMask, s0f, s0n, s1f, s1n].forEach((b) =>
+    [...roomImg, ...hearthImg, ...propImg, backdrop, roomMask, frost, hearthMask, propMask, s0f, s0n, s1f, s1n].forEach((b) =>
       b.close?.()
     );
     // Let the flames establish themselves before the first frame is shown
@@ -237,6 +241,7 @@ export class FireplaceRenderer {
     if (this.targets) {
       freeTarget(gl, this.targets.hdr);
       freeTarget(gl, this.targets.sky);
+      freeTarget(gl, this.targets.curtains);
       this.targets.bloom.forEach((t) => freeTarget(gl, t));
     }
     const bloom = [];
@@ -246,6 +251,7 @@ export class FireplaceRenderer {
     this.targets = {
       hdr: makeTarget(gl, w, h),
       sky: makeTarget(gl, Math.max(2, Math.ceil(w / 1.5)), Math.max(2, Math.ceil(h / 1.5))),
+      curtains: makeTarget(gl, Math.max(2, Math.ceil(w / 4)), Math.max(2, Math.ceil(h / 4))),
       bloom,
     };
   }
@@ -253,9 +259,11 @@ export class FireplaceRenderer {
   _updateCoverTransform() {
     const { imageWidth: iw, imageHeight: ih } = this.metrics;
     // A whisper of overscan gives the parallax room to move
-    this.scale = Math.max(this.vw / iw, this.vh / ih) * 1.018;
+    // and in portrait the hearth is lifted clear of the controls
+    const portrait = this.vh / this.vw > 1.2;
+    this.scale = Math.max(this.vw / iw, this.vh / ih) * (portrait ? 1.0795 : 1.018);
     this.offsetX = (this.vw - iw * this.scale) * 0.5;
-    this.offsetY = (this.vh - ih * this.scale) * 0.54;
+    this.offsetY = (this.vh - ih * this.scale) * (portrait ? 0.9 : 0.54);
   }
 
   // ------------------------------------------------------------------ coordinates & interaction
@@ -428,7 +436,7 @@ export class FireplaceRenderer {
   step(dt) {
     const d = Math.min(dt, 0.05);
     this.time += d;
-    this._adaptQuality(dt);
+    this._adaptQuality();
     lerpPresetState(this.state, this.targetPreset, 1 - Math.exp(-d * 2.1));
     const s = this.state;
 
@@ -570,42 +578,55 @@ export class FireplaceRenderer {
 
   // ------------------------------------------------------------------ drawing
 
-  /** Drop resolution a notch when the GPU cannot hold a smooth frame, and recover when it can. */
-  _adaptQuality(dt) {
-    if (!this.assetsReady || document.hidden || dt > 0.4) return;
-    this._frameMs += (dt * 1000 - this._frameMs) * 0.04;
-    this._sinceScale += dt;
+  /** Drop resolution a notch when the GPU cannot hold a smooth frame. */
+  _adaptQuality() {
+    const now = performance.now();
+    const ms = now - (this._lastFrameAt ?? now);     // wall clock: the simulation step is clamped
+    this._lastFrameAt = now;
+    if (!this.assetsReady || document.hidden || ms > 1000) return;
+    this._frameMs += (ms - this._frameMs) * 0.06;
+    this._sinceScale += ms / 1000;
     if (this._sinceScale < 2.5) return;
-    const slow = this._frameMs > 24 && this.renderScale > 0.5;
-    if (slow) {
-      this.renderScale = Math.max(0.5, this.renderScale * 0.85);
-      this._sinceScale = 0;
+    this._sinceScale = 0;
+    const last = this._lastDrop;
+    if (last && this._frameMs > last.ms * 0.93) {
+      // Fewer pixels bought nothing: the display itself is capped (battery saver, 30 Hz), so stay sharp
+      this.renderScale = last.scale;
+      this._adaptDone = true;
+      this._lastDrop = null;
       this.resize();
+      return;
     }
+    this._lastDrop = null;
+    if (this._adaptDone || this._frameMs < 24 || this.renderScale <= 0.5) return;
+    this._lastDrop = { ms: this._frameMs, scale: this.renderScale };
+    this.renderScale = Math.max(0.5, this.renderScale * 0.8);
+    this.resize();
   }
 
   /** What each baked light layer is worth right now. */
   _lights() {
     const s = this.state;
     const f = this.fireSim.flicker;
-    const fire = (0.42 + 0.60 * s.fireIntensity) * s.hearthGlowIntensity * (1 + this.stokeBoost * 0.55);
+    const fire = (0.12 + 0.86 * Math.pow(s.fireIntensity, 1.25)) * s.hearthGlowIntensity * (1 + this.stokeBoost * 0.55);
     const height = 0.7 + 0.32 * s.flameHeight;
     const [ar, ag, ab] = this._auroraTint();
     const surge = 1 + (this._surge || 0);
     const breathe = 0.9 + 0.1 * Math.sin(this.auroraPhase * 0.9);
     const sky = s.skyFill;
+    const glow = s.auroraIntensity * s.auroraIntensity * 1.5 * surge * breathe;
     return {
       fire,
       moon: s.moonlight,
-      coals: [1, 1.35, 1.7].map((v) => v * 6.5 * s.emberBedGlow * (0.9 + 0.1 * f[2])),
+      coals: [1, 1.35, 1.7].map((v) => v * 6.8 * s.emberBedGlow * s.emberBedGlow * (0.9 + 0.1 * f[2])),
       flameL: [1, 1.2, 1.55].map((v) => v * 7.2 * fire * f[0]),
       flameR: [1, 1.2, 1.55].map((v) => v * 7.2 * fire * f[1]),
       flameC: [1, 1.2, 1.55].map((v) => v * 8.8 * fire * f[2] * height),
       moonC: [1.5, 1.72, 2.05].map((v) => v * s.moonlight),
       sky: [
-        sky * 0.62 + ar * s.auroraIntensity * 1.15 * surge * breathe,
-        sky * 0.86 + ag * s.auroraIntensity * 1.15 * surge * breathe,
-        sky * 1.42 + ab * s.auroraIntensity * 1.15 * surge * breathe,
+        sky * 0.62 + ar * glow,
+        sky * 0.86 + ag * glow,
+        sky * 1.42 + ab * glow,
       ],
       lamps: [1, 1.12, 1.35].map((v) => v * 4.2 * s.lampGlow),
       embers: [1, 1, 1].map((v) => v * 0.36 * s.emberBedGlow * (0.88 + 0.12 * f[2]) * (1 + this.stokeBoost * 0.4)),
@@ -629,7 +650,7 @@ export class FireplaceRenderer {
   render() {
     if (!this.assetsReady || !this.gl || this.gl.isContextLost()) return;
     const gl = this.gl;
-    const { hdr, sky, bloom } = this.targets;
+    const { hdr, sky, curtains, bloom } = this.targets;
     const s = this.state;
     const man = this.man;
     const light = this._lights();
@@ -644,8 +665,15 @@ export class FireplaceRenderer {
     const surge = this._surge || 0;
     const tint = this._auroraTint().map((v) => v * s.auroraIntensity * (1 + surge) * 0.20);
     const warm = [1, 0.5, 0.18].map((v) => v * 0.42 * light.fire * this.fireSim.energy);
-    const skyTop = s.skyTop.map((v) => linear(v) * 0.9);
-    const skyLow = s.skyBottom.map((v) => linear(v) * 1.35);
+    // A storm swallows the light and most of the colour with it
+    const storm = clamp((s.frostIntensity - 0.2) * 2, 0, 1);
+    const night = (rgb, gain) => {
+      const c = rgb.map((v) => linear(v) * gain * (1 - storm * 0.45));
+      const grey = (c[0] + c[1] + c[2]) / 3;
+      return c.map((v) => mix(v, grey, storm * 0.35));
+    };
+    const skyTop = night(s.skyTop, 0.9);
+    const skyLow = night(s.skyBottom, 1.35);
     gl.bindVertexArray(this.emptyVao);
     gl.disable(gl.BLEND);
 
@@ -655,17 +683,22 @@ export class FireplaceRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
 
-    // 1. Night outside, a little under full resolution: it is all soft light anyway
-    const k = sky.w / cw;
+    // 1. Night outside, a little under full resolution
+    const viewFor = (t) => [uView[0], uView[1], uView[2]].map((v) => (v * t.w) / cw).concat(t.h);
+    const uAurora = [s.auroraIntensity * (0.42 + 0.2 * s.auroraCurtains) * (1 + surge * 0.9), this.auroraPhase, clamp(s.auroraHueShift, 0, 1), surge];
+    quad(this.p.aurora, curtains, { uView: viewFor(curtains), uCam, uAurora });
     quad(this.p.exterior, sky, {
-      uView: [uView[0] * k, uView[1] * k, uView[2] * k, sky.h],
+      uView: viewFor(sky),
       uCam,
+      uCurtains: curtains,
+      uTexel: [1 / curtains.w, 1 / curtains.h],
+      uMask: this.tex.roomMask,
       uBackdrop: this.tex.backdrop,
       uSkyTop: skyTop,
       uSkyLow: skyLow,
       uAuroraTint: tint,
       uWarm: warm,
-      uAurora: [s.auroraIntensity * (0.42 + 0.2 * s.auroraCurtains) * (1 + surge * 0.9), this.auroraPhase, clamp(s.auroraHueShift, 0, 1), surge],
+      uAurora,
       uMeteor: [this.meteor.x, this.meteor.y, this.meteor.life, this.meteor.angle],
       uTime,
       uMoon: s.moonlight * 0.75 + 0.12,
@@ -704,6 +737,7 @@ export class FireplaceRenderer {
       uRoom: this.tex.room,
       uHearth: this.tex.hearth,
       uMask: this.tex.roomMask,
+      uFrostMap: this.tex.frost,
       uHearthMask: this.tex.hearthMask,
       uShade0F: this.tex.shade0F,
       uShade0N: this.tex.shade0N,
@@ -712,7 +746,7 @@ export class FireplaceRenderer {
       uInv: [man.invDepth[0], man.invDepth[1]],
       uLift: [lift('book'), lift('chair')],
       uFrost: s.frostIntensity,
-      uFrostLight: [0.05 + tint[0] * 0.5 + warm[0] * 0.16, 0.07 + tint[1] * 0.5 + warm[1] * 0.16, 0.11 + tint[2] * 0.5 + warm[2] * 0.16],
+      uFrostLight: [0.05 + tint[0] * 0.5 + warm[0] * 0.09, 0.075 + tint[1] * 0.5 + warm[1] * 0.10, 0.12 + tint[2] * 0.5 + warm[2] * 0.12],
     });
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
@@ -787,7 +821,8 @@ export class FireplaceRenderer {
       uBloom: bloom[0],
       uCanvas: canvas,
       uFocus: [focus.x / this.vw, 1 - focus.y / this.vh],
-      uExposure: 1.15,
+      // Eyes adjust: a roaring fire stops the lens down, embers open it up
+      uExposure: 1.12 * Math.pow(Math.max(0.3, light.fire), -0.32),
       uBloomGain: 0.05,
       uTime,
     });

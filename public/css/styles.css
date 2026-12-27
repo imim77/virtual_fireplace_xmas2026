@@ -53,6 +53,14 @@ body {
   object-position: 50% 54%;
 }
 
+/* Portrait framing lifts the hearth above the dock; matches FireplaceRenderer._updateCoverTransform */
+@media (max-aspect-ratio: 5 / 6) {
+  .stage-poster {
+    transform: scale(1.06);
+    transform-origin: 50% 101%;
+  }
+}
+
 #fireplace-canvas {
   position: relative;
   display: block;
@@ -412,11 +420,22 @@ body {
 }
 
 @media (max-width: 820px) {
+  .hud-bottom {
+    left: 10px;
+    right: 10px;
+    transform: none;
+  }
+
+  .hud-bottom.hud-hidden {
+    transform: translateY(14px);
+  }
+
   .controls-dock {
     flex-wrap: wrap;
     justify-content: center;
     border-radius: 22px;
     padding: 7px 8px;
+    max-width: 480px;
   }
 
   .preset-group {
@@ -443,15 +462,35 @@ body {
 }
 
 @media (max-width: 480px) {
+  .controls-dock {
+    row-gap: 2px;
+    width: 100%;
+    max-width: 380px;
+  }
+
+  .preset-group {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+    width: 100%;
+  }
+
   .preset-btn {
-    padding: 6px 9px;
-    font-size: 0.73rem;
-    gap: 5px;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 2px 5px;
+    border-radius: 14px;
+    font-size: 0.64rem;
+    letter-spacing: 0;
   }
 
   .preset-btn .icon {
-    width: 14px;
-    height: 14px;
+    width: 17px;
+    height: 17px;
+  }
+
+  .utility-group {
+    gap: 12px;
   }
 
   .spark-hint {

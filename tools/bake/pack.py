@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import frost  # noqa: E402
 import photo  # noqa: E402
 from bake import INSET, LAYERS, PR_BOX, SHADE_LIFT, read_exr, rgb_of  # noqa: E402
 from calib import *  # noqa: E402,F403
@@ -86,10 +87,11 @@ inv = cv2.resize(cv2.medianBlur((1 / np.clip(z, 1.5, 50)).astype(np.float32), 5)
 # Let each edge travel with whatever is in front, and ease into the background behind it
 inv = cv2.GaussianBlur(cv2.dilate(inv, np.ones((7, 7))), (0, 0), 2.2)
 glass = photo.pane_mask()
-dist = cv2.distanceTransform((glass > .5).astype(np.uint8), cv2.DIST_L2, 5) / 48
+dist = cv2.distanceTransform((glass > .5).astype(np.uint8), cv2.DIST_L2, 5) / 90
 dist = cv2.resize(dist.astype(np.float32), PLATE, interpolation=cv2.INTER_LINEAR)
 total += save('room_mask', u8(np.stack([main['sky'][..., 3], (inv - 0.10) / 0.40, dist], -1)), 94)
 man['invDepth'] = [0.10, 0.40]
+total += save('frost', u8(np.repeat(frost.build()[..., None], 3, -1)), 82)
 
 # --- levitating props, chair beside book on one sheet
 boxes = {k: PR_BOX(k) for k in ('chair', 'book')}
@@ -118,15 +120,18 @@ man['propSheet'] = [sheet.shape[1], sheet.shape[0]]
 SH = (960, 540)
 for i in range(len(SHADE_LIFT)):
     r = {}
-    for k in ('flameL', 'flameR', 'flameC', 'moon', 'sky', 'coals'):
+    for k in ('flameL', 'flameR', 'flameC', 'moon', 'sky', 'bounce'):
         lum = lambda a: cv2.resize(a[..., :3].mean(-1), SH, interpolation=cv2.INTER_AREA)  # noqa: E731
-        wi, wo = lum(load(f'shade{i}', k)), lum(main[k])
+        wi, wo = lum(load(f'shade{i}', k)), lum(load('shade_none', k) if k == 'bounce' else main[k])
         floor = np.percentile(wo, 35) + 1e-5
         q = (cv2.GaussianBlur(wi, (0, 0), 0.8) + floor) / (cv2.GaussianBlur(wo, (0, 0), 0.8) + floor)
-        # Nothing the props do reaches the glass or the hearth
-        r[k] = np.clip(q, 0, 1)
+        # Keep the shadows, drop what is only sampling noise between the two renders
+        q = cv2.medianBlur(np.clip(q, 0, 1).astype(np.float32), 5)
+        q = cv2.GaussianBlur(q, (0, 0), 1.0 if k == 'moon' else 2.2)
+        d = 1 - q
+        r[k] = 1 - d * np.clip((d - 0.05) / 0.12, 0, 1)
     total += save(f'shade{i}_fire', u8(np.stack([r['flameL'], r['flameR'], r['flameC']], -1)), 90)
-    total += save(f'shade{i}_night', u8(np.stack([r['moon'], r['sky'], r['coals']], -1)), 90)
+    total += save(f'shade{i}_night', u8(np.stack([r['moon'], r['sky'], r['bounce']], -1)), 90)
 
 json.dump(man, open(os.path.join(OUT, 'manifest.json'), 'w'), indent=1)
 print('total KB', total // 1024)
