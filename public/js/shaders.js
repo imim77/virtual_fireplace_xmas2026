@@ -200,22 +200,22 @@ uniform vec2 uLift;              // shadow keyframe blend: book, chair
 uniform vec3 uFrostLight;
 uniform float uFrost, uTime;
 
-vec2 gx, gy;                     // steady texture footprint, immune to the parallax seams
-vec3 lit(sampler2DArray t, vec2 uv, vec2 size, int i) {
-  vec3 c = textureGrad(t, vec3(uv, float(i)), gx / size, gy / size).rgb;
+// One steady mip level per texture, immune to the parallax seams. size: photo px the texture spans
+float level(ivec2 texels, vec2 size) { return log2(max(float(texels.x) / size.x, float(texels.y) / size.y) * 0.85 / uView.z); }
+vec3 lit(sampler2DArray t, vec2 uv, float lod, int i) {
+  vec3 c = textureLod(t, vec3(uv, float(i)), lod).rgb;
   return c * c;                  // layers are stored as square roots
 }
 
 void main() {
   vec2 px = photoPx();
-  gx = vec2(0.85 / uView.z, 0.0); gy = gx.yx;
   vec2 s = px;
   for (int i = 0; i < 2; i++) {
     float inv = uInv.x + uInv.y * textureLod(uMask, s / vec2(1600.0, 900.0), 0.0).g;
     s = px - slide(inv);
   }
   vec2 uv = s / vec2(1600.0, 900.0);
-  vec4 m = textureGrad(uMask, uv, gx / vec2(1600.0, 900.0), gy / vec2(1600.0, 900.0));
+  vec4 m = textureLod(uMask, uv, level(textureSize(uMask, 0), vec2(1600.0, 900.0)));
 
   // Shadows of the drifting armchair and book, path-traced at two heights and blended as they bob
   float k = mix(uLift.x, uLift.y, smoothstep(0.46, 0.54, uv.x));
@@ -226,21 +226,23 @@ void main() {
   float sh[7] = float[7](0.5 * (sf.x + sf.y), sf.x, sf.y, sf.z, sn.x * under, sn.y * under, sn.z);
 
   vec3 c = vec3(0.0);
-  for (int i = 0; i < 7; i++) c += lit(uRoom, uv, vec2(1600.0, 900.0), i) * uRoomLight[i] * sh[i];
+  float lod = level(textureSize(uRoom, 0).xy, vec2(1600.0, 900.0));
+  for (int i = 0; i < 7; i++) c += lit(uRoom, uv, lod, i) * uRoomLight[i] * sh[i];
 
   vec2 iuv = (s - uInset.xy) / (uInset.zw - uInset.xy);
   vec2 e = min(iuv, 1.0 - iuv) * (uInset.zw - uInset.xy);
   float inside = smoothstep(1.0, 9.0, min(e.x, e.y));
   if (inside > 0.0) {
     vec2 size = uInset.zw - uInset.xy;
-    vec3 hm = textureGrad(uHearthMask, iuv, gx / size, gy / size).rgb;
+    vec3 hm = textureLod(uHearthMask, iuv, level(textureSize(uHearthMask, 0), size)).rgb;
     vec3 h = vec3(0.0);
-    for (int i = 0; i < 7; i++) h += lit(uHearth, iuv, size, i) * uHearthLight[i];
+    lod = level(textureSize(uHearth, 0).xy, size);
+    for (int i = 0; i < 7; i++) h += lit(uHearth, iuv, lod, i) * uHearthLight[i];
     // Inside the hood the wood is centimetres from the flame: hold it back like a photographer would,
     // so logs read as silhouettes with hot edges
     h *= mix(1.0, 1.25 / (dot(h, vec3(0.4, 0.5, 0.1)) + 42.0), hm.r);
     float breathe = 0.62 + 0.75 * vnoise(s * 0.085 + vec2(uTime * 0.21, -uTime * 0.16)) * (0.7 + 0.6 * vnoise(s * 0.31 - uTime * 0.7));
-    h += lit(uHearth, iuv, size, 7) * uHearthLight[7] * breathe;
+    h += lit(uHearth, iuv, lod, 7) * uHearthLight[7] * breathe;
     c = mix(c, h, inside);
   }
 
@@ -248,7 +250,7 @@ void main() {
   float a = m.r;
   float glass = 1.0 - a;
   if (glass > 0.01) {
-    float ice = textureGrad(uFrostMap, uv, gx / vec2(1600.0, 900.0), gy / vec2(1600.0, 900.0)).r;
+    float ice = textureLod(uFrostMap, uv, level(textureSize(uFrostMap, 0), vec2(1600.0, 900.0))).r;
     float reach = (0.10 + uFrost * 1.25) * (0.60 + 0.80 * vnoise(s * 0.031));
     float body = smoothstep(reach, reach * 0.30, m.b);
     float f = body * (ice * 0.92 + 0.10 + 0.16 * uFrost) * (0.40 + uFrost * 0.85);
@@ -393,7 +395,7 @@ void main() {
 export const FINAL_FS = `${FRAG}${NOISE}
 uniform sampler2D uHdr, uBloom;
 uniform vec2 uCanvas, uFocus;
-uniform float uExposure, uBloomGain, uTime;
+uniform float uExposure, uBloomGain, uGrain, uTime;
 vec3 aces(vec3 v) {
   v = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777) * v;
   v = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
@@ -412,6 +414,6 @@ void main() {
   c = mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
   float l = dot(c, vec3(0.3, 0.6, 0.1));
   float g = hash12(gl_FragCoord.xy + fract(uTime * 7.13) * 511.0) + hash12(gl_FragCoord.yx + fract(uTime * 3.77) * 293.0) - 1.0;
-  c += g * mix(0.020, 0.008, smoothstep(0.0, 0.6, l));
+  c += g * uGrain * mix(0.020, 0.008, smoothstep(0.0, 0.6, l));
   o = vec4(c, 1.0);
 }`;

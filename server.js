@@ -20,6 +20,8 @@ const MIME_TYPES = {
   '.jpeg': 'image/jpeg',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.m3u8': 'application/vnd.apple.mpegurl',
+  '.ts': 'video/mp2t',
 };
 
 function sendText(res, statusCode, body, contentType = 'text/plain; charset=utf-8') {
@@ -76,19 +78,43 @@ const server = http.createServer((req, res) => {
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const isAsset = relativePath.startsWith('assets/');
 
-    res.writeHead(200, {
+    // Apple's player may probe a file or fetch it in pieces
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    let start = 0;
+    let end = stats.size - 1;
+    let partial = false;
+    if (range && (range[1] || range[2])) {
+      if (range[1]) {
+        start = Number(range[1]);
+        if (range[2]) end = Math.min(end, Number(range[2]));
+      } else {
+        start = Math.max(0, stats.size - Number(range[2]));
+      }
+      if (start > end) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stats.size}` });
+        res.end();
+        return;
+      }
+      partial = true;
+    }
+
+    res.writeHead(partial ? 206 : 200, {
       'Content-Type': contentType,
-      'Content-Length': stats.size,
+      'Content-Length': end - start + 1,
+      'Accept-Ranges': 'bytes',
+      ...(partial && { 'Content-Range': `bytes ${start}-${end}/${stats.size}` }),
       'Cache-Control': isAsset ? 'public, max-age=3600, must-revalidate' : 'no-cache',
       'X-Content-Type-Options': 'nosniff',
+      // Cast receivers fetch the TV loops from a page of their own
+      ...(relativePath.startsWith('assets/tv/') && { 'Access-Control-Allow-Origin': '*' }),
     });
 
-    if (method === 'HEAD') {
+    if (method === 'HEAD' || stats.size === 0) {
       res.end();
       return;
     }
 
-    const stream = fs.createReadStream(resolvedPath);
+    const stream = fs.createReadStream(resolvedPath, { start, end });
     stream.on('error', () => {
       if (!res.headersSent) {
         sendText(res, 500, 'Internal Server Error');
