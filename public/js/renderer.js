@@ -558,12 +558,22 @@ export class FireplaceRenderer {
       this._push(p.u, p.v, p.size * 1.35, 0, p.vu * 1600 * shutter, p.vv * 900 * shutter, p.inv, p.inside, emberColor(p.hue - p.life * 16, 34 * fade));
     }
     const density = this.state.roomEmberDensity;
+    // Large out-of-focus embers fade as they pass the balloon: over the picture they read as smudges
+    const balloon = this._propPose('balloon');
+    const [x0, y0, x1, y1] = this.man.props.balloon.hit;
+    const clearOfPicture = (e, r) => {
+      const slide = 1132 * (e.inv - 1 / 4.4);      // parallax between the ember and the balloon
+      const du = Math.abs(e.u * 1600 - this.cam.x * slide - (x0 + x1) / 2 - balloon.sway * 1600) - (x1 - x0) / 2;
+      const dv = Math.abs(e.v * 900 + this.cam.z * slide - (y0 + y1) / 2 - balloon.bob * 900) - (y1 - y0) / 2;
+      return clamp((Math.max(du, dv) - r) / 24, 0, 1);
+    };
     this.roomEmbers.slice(0, this._activeEmbers()).forEach((e) => {
       const fade = Math.min(1, e.life * 6) * Math.min(1, (1 - e.life) * 2.5);
       const glow = fade * (0.6 + 0.4 * Math.sin(this.time * 5.2 + e.phase)) * clamp(0.5 + density * 0.4, 0, 1);
       const coc = Math.max(0, e.inv - 0.32) * 26;
       const r = e.size * (e.inv / 0.21) * 1.25 + coc;
-      this._push(e.u, e.v, r, clamp(coc / 3, 0, 1), 0, 0, e.inv, false, emberColor(e.hue, (22 * glow) / (1 + coc * coc * 1.1)));
+      const show = coc > 0 ? clearOfPicture(e, r) : 1;
+      this._push(e.u, e.v, r, clamp(coc / 3, 0, 1), 0, 0, e.inv, false, emberColor(e.hue, (22 * glow * show) / (1 + coc * coc * 1.1)));
     });
     // Dust only shows where moonlight or firelight finds it
     for (const m of this.motes) {
