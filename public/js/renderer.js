@@ -58,6 +58,8 @@ export class FireplaceRenderer {
     this.state = clonePresetState(PRESETS.cozy);
     this.stokeBoost = 0;
     this.time = 0;
+    this.loopSeconds = 0;    // set by tools/tv while recording a loop
+    this.grain = 1;
 
     // Running phases, so changing speed never makes snow or aurora jump
     this.snowFall = 0;
@@ -299,11 +301,17 @@ export class FireplaceRenderer {
   }
 
   /** Current offset of a levitating prop in plate fractions, plus its tilt. */
+  /** Phase of a slow motion. In a recorded loop it completes whole cycles, so the end meets the start. */
+  _cycle(rate) {
+    const turns = (rate * this.loopSeconds) / (Math.PI * 2);
+    return this.time * (this.loopSeconds ? (rate * Math.max(1, Math.round(turns))) / turns : rate);
+  }
+
   _propPose(key) {
     const p = this.floatingProps[key];
-    const bob = Math.sin(this.time * p.bobSpeed + p.phase) * p.bobAmp - p.impulse * 0.022;
-    const angle = Math.sin(this.time * p.bobSpeed * 0.72 + p.phase * 1.3) * p.tiltAmp + p.spinImpulse * 0.14;
-    const sway = Math.sin(this.time * p.bobSpeed * 0.43 + p.phase * 2.1) * (p.swayAmp ?? 0.0016);
+    const bob = Math.sin(this._cycle(p.bobSpeed) + p.phase) * p.bobAmp - p.impulse * 0.022;
+    const angle = Math.sin(this._cycle(p.bobSpeed * 0.72) + p.phase * 1.3) * p.tiltAmp + p.spinImpulse * 0.14;
+    const sway = Math.sin(this._cycle(p.bobSpeed * 0.43) + p.phase * 2.1) * (p.swayAmp ?? 0.0016);
     if (key !== 'balloon') return { bob, angle, sway, scale: 1 };
     return { bob, angle, sway: sway + this.balloonFit.shift, scale: this.balloonFit.scale };
   }
@@ -808,7 +816,7 @@ export class FireplaceRenderer {
         uRect: [rect[0] / sw, rect[1] / sh, rect[2] / sw, rect[3] / sh],
         uDepthInv: 1 / depth,
         // The balloon's ribbon trails behind its drift, more so toward the loose end
-        uRibbon: key === 'balloon' ? [(hit[3] - box[1]) / (box[3] - box[1]), (4.5 + this.floatingProps[key].impulse * 5) / (box[2] - box[0]), this.time * 1.15] : [1, 0, 0],
+        uRibbon: key === 'balloon' ? [(hit[3] - box[1]) / (box[3] - box[1]), (4.5 + this.floatingProps[key].impulse * 5) / (box[2] - box[0]), this._cycle(1.15)] : [1, 0, 0],
       });
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
@@ -849,6 +857,7 @@ export class FireplaceRenderer {
       // Eyes adjust: a roaring fire stops the lens down, embers open it up
       uExposure: 1.12 * Math.pow(Math.max(0.3, light.fire), -0.32),
       uBloomGain: 0.05,
+      uGrain: this.grain,
       uTime,
     });
   }

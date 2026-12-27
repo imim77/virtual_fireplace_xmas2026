@@ -37,7 +37,7 @@ let lastDragSparkAt = 0;
 function updateSubtitle() {
   const preset = PRESETS[activePreset];
   if (!preset) return;
-  const tvSuffix = isStreamingToTV ? ' · Streaming to TV' : '';
+  const tvSuffix = isStreamingToTV ? ' · Playing on your TV' : '';
   presetSubtitle.textContent = `${preset.label} · ${preset.subtitle}${tvSuffix}`;
 }
 
@@ -55,24 +55,22 @@ function setAirPlayPopoverOpen(open) {
 }
 
 const airplay = new AirPlayController({
-  canvas,
   video: airplayVideo,
   audio,
-  onStateChange: ({ isStreamingToTV: streaming, streamReady }) => {
+  mood: activePreset,
+  onStateChange: ({ isStreamingToTV: streaming, failed }) => {
+    const changed = streaming !== isStreamingToTV;
     isStreamingToTV = streaming;
     airplayBtn.classList.toggle('is-active', streaming);
     airplayBtn.setAttribute('aria-pressed', String(streaming));
     airplayBtn.setAttribute('aria-label', streaming ? 'Streaming to TV via AirPlay' : 'AirPlay to TV');
     if (airplayStatus) {
-      if (streaming) {
-        airplayStatus.textContent = 'Streaming live video & hearth audio to TV.';
-        airplayStatus.hidden = false;
-      } else if (streamReady) {
-        airplayStatus.textContent = 'Live video & hearth audio stream ready.';
-        airplayStatus.hidden = false;
-      }
+      airplayStatus.textContent = failed ? 'The TV video could not be loaded. Check the connection and try again.' : '';
+      airplayStatus.hidden = !failed;
     }
     updateSubtitle();
+    if (failed) setAirPlayPopoverOpen(true);
+    if (changed) updateAudioButton(streaming || audio.enabled);
     if (streaming) {
       setAirPlayPopoverOpen(false);
     }
@@ -109,6 +107,7 @@ function applyPreset(presetId) {
   if (!preset) return;
   activePreset = presetId;
   renderer.setPreset(presetId);
+  airplay.setMood(presetId);
 
   updateSubtitle();
   for (const btn of presetButtons) {
@@ -134,6 +133,11 @@ function updateFullscreenButton() {
 }
 
 async function handleToggleAudio() {
+  if (isStreamingToTV) {
+    updateAudioButton(airplay.toggleMuted());
+    showHud();
+    return;
+  }
   const nowOn = await audio.toggle();
   updateAudioButton(nowOn);
   if (nowOn) {
@@ -149,11 +153,6 @@ async function handleAirPlay() {
   }
 
   const result = await airplay.openPicker();
-  if (audio.enabled) {
-    updateAudioButton(true);
-    audio.setPresetParams(renderer.getPresetAudioParams());
-  }
-
   if (result.mode === 'fallback') {
     setAirPlayPopoverOpen(true);
   } else {
@@ -186,7 +185,8 @@ for (const btn of presetButtons) {
 audioBtn.addEventListener('click', handleToggleAudio);
 volumeSlider.addEventListener('input', (e) => {
   audio.setVolume(e.target.value);
-  if (!audio.enabled && Number(e.target.value) > 0) {
+  airplay.setVolume(audio.volume);
+  if (!isStreamingToTV && !audio.enabled && Number(e.target.value) > 0) {
     audio.enable().then((ok) => updateAudioButton(ok));
   }
   showHud();
@@ -310,6 +310,7 @@ renderer
   .catch((err) => console.error('Asset loading error:', err))
   .finally(() => {
     showHud();
+    airplay.prepare();
     requestAnimationFrame((now) => {
       lastFrameTime = now;
       animate(now);

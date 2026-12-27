@@ -12,7 +12,6 @@ export class FireplaceAudio {
 
     this.masterGain = null;
     this.localOutGain = null;
-    this.mediaStreamDest = null;
     this.analyser = null;
     this._analyserBuf = null;
     this.localMuted = false;
@@ -73,17 +72,11 @@ export class FireplaceAudio {
       compressor.connect(this.analyser);
     }
 
-    // Local speaker output (muted automatically while streaming wirelessly to TV)
+    // Local speaker output (silent while a TV plays the recorded loop)
     this.localOutGain = ctx.createGain();
     this.localOutGain.gain.value = this.localMuted ? 0 : 1;
     compressor.connect(this.localOutGain);
     this.localOutGain.connect(ctx.destination);
-
-    // MediaStream tap for AirPlay / Remote Playback TV streaming
-    if (typeof ctx.createMediaStreamDestination === 'function') {
-      this.mediaStreamDest = ctx.createMediaStreamDestination();
-      compressor.connect(this.mediaStreamDest);
-    }
 
     // Subtle 0.36s wooden A-frame cabin impulse response reverb
     this.reverbNode = ctx.createConvolver();
@@ -316,15 +309,17 @@ export class FireplaceAudio {
     }
   }
 
-  getMediaStream() {
-    this._ensureGraph();
-    return this.mediaStreamDest ? this.mediaStreamDest.stream : null;
-  }
-
+  /** Hands the sound to the TV and back. Suspended rather than turned down, so nothing here keeps playing. */
   setLocalOutputMuted(muted) {
     this.localMuted = Boolean(muted);
     if (!this.ctx || !this.localOutGain) return;
-    this.localOutGain.gain.setTargetAtTime(this.localMuted ? 0 : 1, this.ctx.currentTime, 0.06);
+    if (this.localMuted) {
+      this.localOutGain.gain.value = 0;
+      this.ctx.suspend().catch(() => {});
+    } else {
+      this.localOutGain.gain.setTargetAtTime(1, this.ctx.currentTime, 0.06);
+      if (this.enabled) this.ctx.resume().catch(() => {});
+    }
   }
 
   getAudioMetrics() {
@@ -337,15 +332,12 @@ export class FireplaceAudio {
       }
       rms = Math.sqrt(sum / this._analyserBuf.length);
     }
-    const audioTrack = this.mediaStreamDest ? this.mediaStreamDest.stream.getAudioTracks()[0] : null;
     return {
       state: this.ctx ? this.ctx.state : 'uninitialized',
       enabled: this.enabled,
       volume: this.volume,
       rms: Number(rms.toFixed(5)),
       localMuted: this.localMuted,
-      hasMediaStream: Boolean(this.mediaStreamDest),
-      audioTrackState: audioTrack ? audioTrack.readyState : 'none',
     };
   }
 
@@ -458,7 +450,8 @@ export class FireplaceAudio {
   }
 
   triggerSparkBurst(intensity = 1) {
-    if (!this.enabled || !this.ctx) return;
+    if (!this.enabled || !this.ctx || this.localMuted) return;
+    if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});    // after a call, or back from the TV
     this._playWoodPop(0.9 * intensity);
     const count = 3 + Math.floor(Math.random() * 4);
     for (let i = 0; i < count; i++) {
@@ -470,7 +463,7 @@ export class FireplaceAudio {
   }
 
   update(dt, stokeBoost = 0) {
-    if (!this.initialized || !this.enabled || !this.ctx) return;
+    if (!this.initialized || !this.enabled || !this.ctx || this.localMuted) return;
     this._elapsed += dt;
     const now = this.ctx.currentTime;
     const t = this._elapsed;
