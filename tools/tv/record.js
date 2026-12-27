@@ -224,12 +224,12 @@ function lists() {
   const rate = (bytes, seconds) => Math.ceil((bytes * 8) / seconds / 1000) * 1000;
   let rows = '';
   for (let r = 0; r < (HOURS * 3600) / LOOP; r++) for (let i = 0; i < per; i++) rows += `#EXTINF:${SEGMENT}.0,\nr${r}/${i}.ts\n`;
-  fs.writeFileSync(path.join(dir, 'index.m3u8'),
+  fs.writeFileSync(path.join(dir, 'video.m3u8'),
     `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${SEGMENT}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n${rows}#EXT-X-ENDLIST\n`);
   // Says up front that this is video, and of which kind, before a single piece is loaded
   fs.writeFileSync(path.join(dir, 'master.m3u8'),
     `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=${rate(Math.max(...sizes), SEGMENT)},` +
-    `AVERAGE-BANDWIDTH=${rate(sizes.reduce((x, y) => x + y), LOOP)},CODECS="avc1.640029,mp4a.40.2",RESOLUTION=${W}x${H},FRAME-RATE=${FPS}.000\nindex.m3u8\n`);
+    `AVERAGE-BANDWIDTH=${rate(sizes.reduce((x, y) => x + y), LOOP)},CODECS="avc1.640029,mp4a.40.2",RESOLUTION=${W}x${H},FRAME-RATE=${FPS}.000\nvideo.m3u8\n`);
 }
 
 Promise.resolve({ frames, sound, pack, lists }[job]()).catch((e) => {

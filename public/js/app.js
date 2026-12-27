@@ -58,20 +58,25 @@ const airplay = new AirPlayController({
   video: airplayVideo,
   audio,
   mood: activePreset,
-  onStateChange: ({ isStreamingToTV: streaming, failed }) => {
+  onStateChange: ({ isStreamingToTV: streaming, failed, stuck, soundOn }) => {
     const changed = streaming !== isStreamingToTV;
     isStreamingToTV = streaming;
     airplayBtn.classList.toggle('is-active', streaming);
     airplayBtn.setAttribute('aria-pressed', String(streaming));
     airplayBtn.setAttribute('aria-label', streaming ? 'Streaming to TV via AirPlay' : 'AirPlay to TV');
     if (airplayStatus) {
-      airplayStatus.textContent = failed ? 'The TV video could not be loaded. Check the connection and try again.' : '';
-      airplayStatus.hidden = !failed;
+      airplayStatus.textContent = failed
+        ? 'The TV video could not be loaded. Check the connection and try again.'
+        : stuck
+          ? 'Your TV is connected but has not started the video. Pick it again, or use Screen Mirroring in Control Center.'
+          : '';
+      airplayStatus.hidden = !failed && !stuck;
     }
     updateSubtitle();
-    if (failed) setAirPlayPopoverOpen(true);
-    if (changed) updateAudioButton(streaming || audio.enabled);
-    if (streaming) {
+    updateAudioButton(soundOn);
+    if (failed || stuck) {
+      setAirPlayPopoverOpen(true);
+    } else if (streaming && changed) {
       setAirPlayPopoverOpen(false);
     }
   },
@@ -133,7 +138,7 @@ function updateFullscreenButton() {
 }
 
 async function handleToggleAudio() {
-  if (isStreamingToTV) {
+  if (airplay.hasSound) {
     updateAudioButton(airplay.toggleMuted());
     showHud();
     return;
@@ -186,7 +191,7 @@ audioBtn.addEventListener('click', handleToggleAudio);
 volumeSlider.addEventListener('input', (e) => {
   audio.setVolume(e.target.value);
   airplay.setVolume(audio.volume);
-  if (!isStreamingToTV && !audio.enabled && Number(e.target.value) > 0) {
+  if (!airplay.hasSound && !audio.enabled && Number(e.target.value) > 0) {
     audio.enable().then((ok) => updateAudioButton(ok));
   }
   showHud();

@@ -18,7 +18,7 @@ done
 Needs `ffmpeg` and Playwright with Chromium. A new mood needs its own recording, or the AirPlay button has
 nothing to send for it.
 
-`index.m3u8` lists the same six pieces over and over for six hours, as `r0/0.ts`, `r0/1.ts` ... `r1/0.ts` and so
+`video.m3u8` lists the same six pieces over and over for six hours, as `r0/0.ts`, `r0/1.ts` ... `r1/0.ts` and so
 on. Those folders do not exist: `tv-stream.js` in the server hands out the same pieces with their clock moved on,
 so a TV sees one ordinary continuous video. A plain file host cannot do that; the loops need `server.js`.
 

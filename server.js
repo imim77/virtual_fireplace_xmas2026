@@ -102,7 +102,7 @@ const server = http.createServer((req, res) => {
   const isAsset = relativePath.startsWith('assets/');
   const headers = {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-    'Cache-Control': isAsset ? 'public, max-age=3600, must-revalidate' : 'no-cache',
+    'Cache-Control': isAsset && ext !== '.m3u8' ? 'public, max-age=3600, must-revalidate' : 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     // Cast receivers fetch the TV loops from a page of their own
     ...(relativePath.startsWith('assets/tv/') && { 'Access-Control-Allow-Origin': '*' }),
